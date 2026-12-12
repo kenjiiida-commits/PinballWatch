@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Name=Pinball Watch
+Name[ja]=眺めるピンボール
+Comment=An automatic pinball machine to watch
+Comment[ja]=自動で動き続けるピンボールを眺める
+Exec=pinball-watch
+Icon=pinball-watch
+Terminal=false
+Categories=Game;ArcadeGame;
+Keywords=pinball;screensaver;ピンボール;眺める;
+Actions=watch;
+
+[Desktop Action watch]
+Name=Watch mode (fullscreen with clock)
+Name[ja]=眺めモードで起動（全画面・時計つき）
+Exec=pinball-watch --watch
