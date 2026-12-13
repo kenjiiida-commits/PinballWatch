@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-眺めるピンボール（Pinball Watch） v0.9.0
+眺めるピンボール（Pinball Watch） v0.10.0
 自動で動き続けるピンボールを眺めるためのソフト。
 台の大きさ・ボールの重さ・傾きは実物のピンボール台に合わせています。
   台: 幅 514mm × 奥行 1067mm（20.25 × 42 インチ）
@@ -20,7 +20,7 @@ import sys
 import wave
 
 from PySide6.QtCore import (Qt, QTimer, QElapsedTimer, QPointF, QTime,
-                            QSettings, QUrl, QRectF, QStandardPaths, QDateTime)
+                            QSettings, QUrl, QRectF, QStandardPaths, QDateTime, QDate)
 from PySide6.QtGui import (QPainter, QColor, QPen, QBrush, QRadialGradient,
                            QFont, QPainterPath, QPolygonF, QImage)
 from PySide6.QtWidgets import QApplication, QWidget
@@ -31,7 +31,7 @@ try:
 except Exception:          # QtMultimedia が入っていないときは音なしで動く
     HAVE_SOUND = False
 
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 
 # 物理の計算だけで使う乱数（リプレイで同じ動きを再現するため、画面の演出用とは分ける）
 rnd = random.Random()
@@ -187,8 +187,42 @@ class Flipper:
             self.angle, self.omega = self.rest, 0.0
 
 
+# 日替わりの台（動かせる仕掛けの置き場所）。0 番が最初の台
+LAYOUTS = [
+    {"name": "はじまり",
+     "bumpers": [(170, 300), (304, 300), (237, 410)], "bell": (215, 252),
+     "posts": [(105, 560), (369, 560), (237, 640), (95, 430), (379, 430)],
+     "windmill": (300, 770), "disc": (175, 690), "mtarget": (237, 470), "magnet": (237, 525)},
+    # ここから下は、自動で作ってシミュレーションで確かめた配置
+    {"name": "星座",
+     "bumpers": [(266, 437), (204, 309), (301, 342)], "bell": (265, 255),
+     "posts": [(244, 660), (106, 621), (89, 521), (194, 663), (379, 578)],
+     "windmill": (252, 780), "disc": (289, 611), "mtarget": (295, 518), "magnet": (220, 481)},
+    {"name": "迷い道",
+     "bumpers": [(215, 338), (223, 430), (312, 305)], "bell": (189, 260),
+     "posts": [(347, 599), (118, 655), (236, 645), (318, 420), (108, 601)],
+     "windmill": (180, 738), "disc": (270, 719), "mtarget": (298, 513), "magnet": (251, 547)},
+    {"name": "三つ星",
+     "bumpers": [(218, 311), (298, 437), (113, 458)], "bell": (299, 334),
+     "posts": [(380, 584), (110, 590), (172, 660), (223, 387), (215, 440)],
+     "windmill": (213, 730), "disc": (276, 627), "mtarget": (299, 519), "magnet": (210, 482)},
+    {"name": "流れ星",
+     "bumpers": [(268, 308), (226, 441), (113, 460)], "bell": (190, 284),
+     "posts": [(213, 680), (326, 599), (109, 618), (375, 565), (268, 680)],
+     "windmill": (286, 768), "disc": (125, 682), "mtarget": (295, 514), "magnet": (318, 558)},
+    {"name": "花火",
+     "bumpers": [(114, 464), (291, 393), (222, 272)], "bell": (293, 311),
+     "posts": [(314, 561), (252, 593), (205, 414), (275, 644), (392, 579)],
+     "windmill": (307, 758), "disc": (189, 685), "mtarget": (284, 488), "magnet": (236, 625)},
+    {"name": "月夜",
+     "bumpers": [(267, 302), (295, 405), (111, 459)], "bell": (180, 281),
+     "posts": [(128, 630), (230, 679), (269, 571), (113, 562), (328, 585)],
+     "windmill": (180, 752), "disc": (303, 761), "mtarget": (288, 507), "magnet": (274, 609)},
+]
+
+
 class Table:
-    def __init__(self):
+    def __init__(self, layout=0):
         self.balls = []
         self.walls = []       # (ax, ay, bx, by, 半径, 反発)
         self.kickers = []     # スリングショット (ax, ay, bx, by, 光る時間)
@@ -215,6 +249,8 @@ class Table:
         self.vortex_lit = True    # ランプの途中から渦巻きへ行ける
         self.next_million = 1000000
         self.build()
+        self.layout = layout % len(LAYOUTS)
+        self.apply_layout(LAYOUTS[self.layout])
         self.flippers = [Flipper(150.0, 958.0, 1), Flipper(324.0, 958.0, -1),
                          Flipper(310.0, 236.0, 1, 36.0, 6.0, 4.0, level=1),
                          Flipper(420.0, 236.0, -1, 36.0, 6.0, 4.0, level=1)]
@@ -299,7 +335,7 @@ class Table:
         # 動くおもちゃ：風車・ランプの扉・左右に動く的
         self.windmill = {"x": 300.0, "y": 770.0, "len": 30.0, "angle": 0.0, "w": 4.0}
         self.door = {"open": 1.0, "want": 1.0, "timer": rnd.uniform(6, 12)}
-        self.mtarget = {"x": 237.0, "y": 470.0, "t": 0.0, "lit": 0.0}
+        self.mtarget = {"x": 237.0, "y": 470.0, "t": 0.0, "lit": 0.0, "cx": 237.0}
         # マグネット（ときどき動いて、ボールをつかんで投げる）
         self.magnet = {"x": 237.0, "y": 525.0, "on": 0.0, "next": rnd.uniform(12, 20),
                        "ball": None, "hold": 0.0}
@@ -379,6 +415,34 @@ class Table:
             return self._bounce(b, nx, ny, 0, 0, rest), nx, ny
         return 0.0, 0, 0
 
+    def apply_layout(self, L):
+        self.bumpers = [[float(x), float(y), 30.0, 0.0] for (x, y) in L["bumpers"]]
+        self.bell["x"], self.bell["y"] = float(L["bell"][0]), float(L["bell"][1])
+        self.posts = [(float(x), float(y), 9.0) for (x, y) in L["posts"]]
+        self.windmill["x"], self.windmill["y"] = map(float, L["windmill"])
+        self.disc["x"], self.disc["y"] = map(float, L["disc"])
+        mx, my = L["mtarget"]
+        self.mtarget.update(x=float(mx), cx=float(mx), y=float(my))
+        self.magnet["x"], self.magnet["y"] = map(float, L["magnet"])
+
+    # ---- 壁の当たり判定を速くする（近くの壁だけ調べる） ----
+    CELL = 64.0
+
+    def wall_cell(self, b):
+        g = getattr(self, "_wgrid", None)
+        if g is None:
+            g = {}
+            for w in self.walls:
+                ax, ay, bx, by, rad, rest = w
+                m = rad + BALL_R + 3.0
+                x0, x1 = int((min(ax, bx) - m) // self.CELL), int((max(ax, bx) + m) // self.CELL)
+                y0, y1 = int((min(ay, by) - m) // self.CELL), int((max(ay, by) + m) // self.CELL)
+                for cx in range(x0, x1 + 1):
+                    for cy in range(y0, y1 + 1):
+                        g.setdefault((cx, cy), []).append(w)
+            self._wgrid = g
+        return g.get((int(b.x // self.CELL), int(b.y // self.CELL)), ())
+
     # ---- 得点・仕掛け ----
     def add(self, pts):
         self.score += pts
@@ -403,6 +467,39 @@ class Table:
             self.say(f"COMBO x{self.combo}", 1.4)
             self.events.append((f"combo{min(self.combo, 5)}", 1.0))
             self.fx.append(("combo", x, y))
+
+    def rain(self, n=30):
+        """ボールの雨：台の上のあちこちから、たくさんのボールを降らせる"""
+        placed = 0
+        tries = 0
+        while placed < n and tries < 3000:
+            tries += 1
+            x, y = rnd.uniform(40, 430), rnd.uniform(70, 470)
+            if 285 < x < 445 and y < 270:              # ミニ台の下は見えないので避ける
+                continue
+            b = Ball(x, y, rnd.uniform(-150, 150), rnd.uniform(0, 200))
+            ok = True
+            for (ax, ay, bx, by, rad, rest) in self.wall_cell(b):
+                t, qx, qy = self._closest(x, y, ax, ay, bx, by)
+                if math.hypot(x - qx, y - qy) < BALL_R + rad + 2:
+                    ok = False
+                    break
+            for (cx, cy, r) in [(bp[0], bp[1], bp[2]) for bp in self.bumpers] + \
+                    [(px, py, pr) for (px, py, pr) in self.posts] + \
+                    [(self.bell["x"], self.bell["y"], self.bell["r"]),
+                     (self.vx_["x"], self.vx_["y"], 70.0)]:
+                if math.hypot(x - cx, y - cy) < BALL_R + r + 4:
+                    ok = False
+            for o in self.balls:
+                if math.hypot(x - o.x, y - o.y) < 2 * BALL_R + 2:
+                    ok = False
+            if ok:
+                self.balls.append(b)
+                placed += 1
+        self.mb = True
+        self.say("BALL RAIN", 3.0)
+        self.events.append(("siren", 1.0))
+        self.fx.append(("mb", TW / 2, 300))
 
     def start_multiball(self):
         self.mb = True
@@ -732,14 +829,16 @@ class Table:
         dr["open"] += max(-2.5 * dt, min(2.5 * dt, dr["want"] - dr["open"]))
         mt = self.mtarget
         mt["t"] += dt
-        mt["x"] = 237.0 + 36.0 * math.sin(mt["t"] * 1.3)
+        mt["x"] = mt["cx"] + 36.0 * math.sin(mt["t"] * 1.3)
         mt["lit"] = max(0.0, mt["lit"] - dt)
 
     def collide_toys(self, b):
         wm = self.windmill
         cx, cy = wm["x"], wm["y"]
-        self.collide_circle(b, cx, cy, 6.0, 0.5)
-        for i in range(3):                              # 風車の羽根（回っている面で打つ）
+        near_wm = abs(b.x - cx) < wm["len"] + 20 and abs(b.y - cy) < wm["len"] + 20
+        if near_wm:
+            self.collide_circle(b, cx, cy, 6.0, 0.5)
+        for i in (range(3) if near_wm else ()):                              # 風車の羽根（回っている面で打つ）
             a = wm["angle"] + i * 2 * math.pi / 3
             ex, ey = cx + math.cos(a) * wm["len"], cy + math.sin(a) * wm["len"]
             t, qx, qy = self._closest(b.x, b.y, cx, cy, ex, ey)
@@ -755,9 +854,11 @@ class Table:
                     self.add(100)
                     self.events.append(("windmill", min(1.0, imp / 2000)))
         dr = self.door
-        if dr["open"] < 0.6:                            # 扉が閉まっているとランプに入れない
+        if dr["open"] < 0.6 and 520 < b.y < 580 and 130 < b.x < 226:  # 扉が閉まっているとランプに入れない
             self.collide_seg(b, 160, 550, 196, 550, 3.0, 0.4)
         mt = self.mtarget
+        if abs(b.y - mt["y"]) > 24:
+            return
         vx_t = 36.0 * 1.3 * math.cos(mt["t"] * 1.3)
         t, qx, qy = self._closest(b.x, b.y, mt["x"] - 16, mt["y"], mt["x"] + 16, mt["y"])
         nx, ny = b.x - qx, b.y - qy
@@ -999,12 +1100,13 @@ class Table:
                         self.events.append(("grab", 1.0))
                         continue
 
-            for (ax, ay, bx, by, rad, rest) in self.walls:
+            for (ax, ay, bx, by, rad, rest) in self.wall_cell(b):
                 self.collide_seg(b, ax, ay, bx, by, rad, rest)
             self.collide_gate(b)
             self.check_lanes(b)
             sp = math.hypot(b.vx, b.vy)
-            for k in self.kickers:
+            bx_, by_ = b.x, b.y
+            for k in (self.kickers if 660 < by_ < 870 else ()):
                 imp, nx, ny = self.collide_seg(b, k[0], k[1], k[2], k[3], 5.0,
                                                rubber(0.75, sp))
                 if imp > 120:
@@ -1015,6 +1117,9 @@ class Table:
                     self.add(10)
                     self.events.append(("sling", 1.0))
             for bp in self.bumpers:
+                lim = bp[2] + BALL_R
+                if abs(bx_ - bp[0]) > lim or abs(by_ - bp[1]) > lim:
+                    continue
                 imp, nx, ny = self.collide_circle(b, bp[0], bp[1], bp[2], 0.6)
                 if imp > 40:
                     self.kick(b, nx, ny, 1900)
@@ -1024,7 +1129,9 @@ class Table:
                     self.add(200 if self.super_time > 0 else 100)
                     self.events.append(("bumper", 1.0))
             bl_ = self.bell
-            imp, nx, ny = self.collide_circle(b, bl_["x"], bl_["y"], bl_["r"], 0.5)
+            imp = 0.0
+            if abs(bx_ - bl_["x"]) < 32 and abs(by_ - bl_["y"]) < 32:
+                imp, nx, ny = self.collide_circle(b, bl_["x"], bl_["y"], bl_["r"], 0.5)
             if imp > 150:
                 bl_["swing"] += max(-0.6, min(0.6, -nx * imp / 3000))
                 bl_["ring"] = 1.2
@@ -1033,11 +1140,13 @@ class Table:
                 self.add(1000)
                 self.events.append(("bell", min(1.0, 0.4 + imp / 2500)))
             for (px, py, pr) in self.posts:
+                if abs(bx_ - px) > pr + BALL_R or abs(by_ - py) > pr + BALL_R:
+                    continue
                 imp, _, _ = self.collide_circle(b, px, py, pr, rubber(0.85, sp))
                 if imp > 400:
                     self.events.append(("post", min(1.0, imp / 2500)))
                     self.fx.append(("post", px, py))
-            for dt_ in self.drops:
+            for dt_ in (self.drops if bx_ > 425 else ()):
                 if not dt_[3]:
                     imp, _, _ = self.collide_seg(b, dt_[0], dt_[1], dt_[0], dt_[2],
                                                  4.0, 0.4)
@@ -1047,7 +1156,8 @@ class Table:
                         self.add(500)
                         self.events.append(("drop", 1.0))
             for f in self.flippers:
-                if f.level == 0:
+                if f.level == 0 and abs(by_ - f.py) < f.length + 30 \
+                        and abs(bx_ - f.px) < f.length + 30:
                     self.collide_flipper(b, f)
             self.collide_toys(b)
 
@@ -1064,6 +1174,8 @@ class Table:
                 if a.held or c.held or a.level != c.level:
                     continue
                 dx, dy = c.x - a.x, c.y - a.y
+                if dx > 27 or dx < -27 or dy > 27 or dy < -27:
+                    continue
                 d = math.hypot(dx, dy)
                 if 0 < d < 2 * BALL_R:
                     nx, ny = dx / d, dy / d
@@ -1145,6 +1257,32 @@ THEMES = {
     },
 }
 THEME_ORDER = ["night", "retro", "neon"]
+PALETTE_SHIFTS = [0, 150, 40, 260, 200, 320, 100]   # 日替わりで色合いを回す角度
+
+
+def shift_rgb(rgb, deg):
+    if deg == 0:
+        return rgb
+    c = QColor(*rgb)
+    h, s_, v, _ = c.getHsv()
+    if h < 0:
+        return rgb
+    c.setHsv((h + deg) % 360, s_, v)
+    return (c.red(), c.green(), c.blue())
+
+
+_THEME_CACHE = {}
+
+
+def themed(key, deg):
+    """台のデザインに、日替わりの色合いをかける"""
+    k = (key, deg)
+    if k not in _THEME_CACHE:
+        th = dict(THEMES[key])
+        for name in ("bumper", "bumper_ring", "bumper_cap", "sling", "drop", "trail", "deco"):
+            th[name] = shift_rgb(th[name], deg)
+        _THEME_CACHE[k] = th
+    return _THEME_CACHE[k]
 
 
 def C(rgb, a=255):
@@ -1475,7 +1613,12 @@ class PinballView(QWidget):
         self.trail = st.value("trail", True, type=bool)
         self.sound_on = st.value("sound", True, type=bool)
         self.speed = float(st.value("speed", 1.0))
-        self.table = Table()
+        day = QDate.currentDate().toJulianDay()
+        self.layout_idx = day % len(LAYOUTS)            # 毎晩ちがう台
+        self.palette = PALETTE_SHIFTS[(day // len(LAYOUTS)) % len(PALETTE_SHIFTS)]
+        self.table = Table(self.layout_idx)
+        self.table.say(f"No.{self.layout_idx + 1} {LAYOUTS[self.layout_idx]['name']}", 4.0)
+        self.rain_t = random.uniform(400, 800)          # 眺めモードでときどき雨
         self.table.launch()
         self.paused = False
         self.acc = 0.0
@@ -1571,6 +1714,10 @@ class PinballView(QWidget):
         """眺めモードでは、ときどきボールの数を変えて飽きないようにする"""
         if self.replay:
             return
+        self.rain_t -= el
+        if self.rain_t <= 0 and not self.table.mb:
+            self.rain_t = random.uniform(600, 1200)     # 10〜20分に一度、ボールの雨
+            self.table.rain(30)
         self.watch_clock += el
         if self.watch_clock > 150:          # 2分半ごと
             self.watch_clock = 0.0
@@ -1596,7 +1743,7 @@ class PinballView(QWidget):
                 self.acc_r -= DT
             for b in self.table.balls:
                 b.trail.append((b.x, b.y))
-                if len(b.trail) > 45:
+                while len(b.trail) > (45 if len(self.table.balls) <= 8 else 12):
                     b.trail.pop(0)
             if self.table.steps >= self.replay["end"]:
                 self.stop_replay()
@@ -1616,7 +1763,7 @@ class PinballView(QWidget):
             self.map_time += el
             for b in self.table.balls:
                 b.trail.append((b.x, b.y))
-                if len(b.trail) > 45:
+                while len(b.trail) > (45 if len(self.table.balls) <= 8 else 12):
                     b.trail.pop(0)
             self.draw_map_step()
             if self.replay_queue is not None:
@@ -1889,7 +2036,7 @@ class PinballView(QWidget):
 
     # ---- 描画 ----
     def paintEvent(self, ev):
-        th = THEMES[self.theme_key]
+        th = themed(self.theme_key, self.palette)
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         p.fillRect(self.rect(), C(th["bg"]))
@@ -2088,7 +2235,8 @@ class PinballView(QWidget):
         if not self.sound.ok:
             snd = "音 使えません"
         cam = {"full": "全体", "follow": "追いかけ", "auto": "自動"}[self.cam_mode]
-        info = (f"ボール {len(T.balls)}   ヒット {T.hits}   速さ {self.speed:g}倍   "
+        info = (f"No.{T.layout + 1} {LAYOUTS[T.layout]['name']}   "
+                f"ボール {len(T.balls)}   ヒット {T.hits}   速さ {self.speed:g}倍   "
                 f"{THEMES[self.theme_key]['name']}   {snd}   カメラ {cam}   "
                 f"リプレイ {'あり' if self.replay_on else 'なし'}")
         if self.paused:
@@ -2100,8 +2248,9 @@ class PinballView(QWidget):
             lines = ["スペース: ボール追加　T: 軌跡　＋/−: 速さ　D: デザイン",
                      "S: 音　W: 眺めモード　P: 一時停止　R: やり直し",
                      "C: カメラ　Y: リプレイ　M: 通り道の地図　G: 地図を保存",
+                     "N: 次の台　B: ボールの雨",
                      "F11: 全画面　Esc: 終了"]
-            p.fillRect(QRectF(4, 4, 490, 96), QColor(0, 0, 0, 140))
+            p.fillRect(QRectF(4, 4, 490, 118), QColor(0, 0, 0, 140))
             for i, t in enumerate(lines):
                 p.drawText(12, 24 + i * 22, t)
         if self.msg_time > 0:
@@ -2306,7 +2455,8 @@ class PinballView(QWidget):
         # 左右に動く的
         mt = T.mtarget
         p.setPen(QPen(QColor(80, 80, 90), 2))
-        p.drawLine(QPointF(195, 478), QPointF(279, 478))      # 走るレール
+        p.drawLine(QPointF(mt["cx"] - 42, mt["y"] + 8),
+                   QPointF(mt["cx"] + 42, mt["y"] + 8))         # 走るレール
         col = (255, 255, 150) if mt["lit"] > 0 else (255, 120, 40)
         p.setPen(QPen(C(col), 8, Qt.SolidLine, Qt.RoundCap))
         p.drawLine(QPointF(mt["x"] - 16, mt["y"]), QPointF(mt["x"] + 16, mt["y"]))
@@ -2708,6 +2858,15 @@ class PinballView(QWidget):
                       "通り道の地図: 地図だけ"][self.map_mode])
         elif k == Qt.Key_G:
             self.save_map()
+        elif k == Qt.Key_N:                               # 次の台
+            self.layout_idx = (self.layout_idx + 1) % len(LAYOUTS)
+            self.table = Table(self.layout_idx)
+            self.table.launch()
+            self.snaps, self.replay_queue = [], None
+            self.table.say(f"No.{self.layout_idx + 1} {LAYOUTS[self.layout_idx]['name']}", 3.0)
+        elif k == Qt.Key_B:                               # ボールの雨
+            if len(self.table.balls) < 12:
+                self.table.rain(30)
         elif k == Qt.Key_Space:
             if len(self.table.balls) < 8:
                 self.table.launch()
@@ -2720,7 +2879,7 @@ class PinballView(QWidget):
         elif k == Qt.Key_P:
             self.paused = not self.paused
         elif k == Qt.Key_R:
-            self.table = Table()
+            self.table = Table(self.layout_idx)
             self.table.launch()
             self.snaps, self.replay_queue = [], None
         elif k == Qt.Key_D:
