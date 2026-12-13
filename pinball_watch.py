@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-眺めるピンボール（Pinball Watch） v0.8.0
+眺めるピンボール（Pinball Watch） v0.9.0
 自動で動き続けるピンボールを眺めるためのソフト。
 台の大きさ・ボールの重さ・傾きは実物のピンボール台に合わせています。
   台: 幅 514mm × 奥行 1067mm（20.25 × 42 インチ）
@@ -11,6 +11,7 @@
 License: MIT  Author: 飯田顕治
 """
 import bisect
+import copy
 import math
 import os
 import random
@@ -19,9 +20,9 @@ import sys
 import wave
 
 from PySide6.QtCore import (Qt, QTimer, QElapsedTimer, QPointF, QTime,
-                            QSettings, QUrl, QRectF)
+                            QSettings, QUrl, QRectF, QStandardPaths, QDateTime)
 from PySide6.QtGui import (QPainter, QColor, QPen, QBrush, QRadialGradient,
-                           QFont, QPainterPath, QPolygonF)
+                           QFont, QPainterPath, QPolygonF, QImage)
 from PySide6.QtWidgets import QApplication, QWidget
 
 try:
@@ -30,7 +31,10 @@ try:
 except Exception:          # QtMultimedia が入っていないときは音なしで動く
     HAVE_SOUND = False
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
+
+# 物理の計算だけで使う乱数（リプレイで同じ動きを再現するため、画面の演出用とは分ける）
+rnd = random.Random()
 
 # ---- 実物に合わせた寸法（単位: mm, 秒） ----
 TW, TH = 514.0, 1067.0          # 台の幅・奥行
@@ -198,6 +202,7 @@ class Table:
         self.super_time = 0.0     # 両方のレーンが光るとバンパー得点2倍
         self.roll_reset = 0.0
         self.time = 0.0
+        self.steps = 0            # 何回計算したか（リプレイの目印）
         self.nudges = []          # ナッジした時刻（揺らしすぎ防止）
         self.shake = 0.0          # 画面の揺れ
         self.msg, self.msg_t = "", 0.0    # 表示器に出す文字
@@ -293,10 +298,10 @@ class Table:
         self.mini_cup = {"x": 365.0, "y": 122.0, "cool": 0.0, "release": 0.0}
         # 動くおもちゃ：風車・ランプの扉・左右に動く的
         self.windmill = {"x": 300.0, "y": 770.0, "len": 30.0, "angle": 0.0, "w": 4.0}
-        self.door = {"open": 1.0, "want": 1.0, "timer": random.uniform(6, 12)}
+        self.door = {"open": 1.0, "want": 1.0, "timer": rnd.uniform(6, 12)}
         self.mtarget = {"x": 237.0, "y": 470.0, "t": 0.0, "lit": 0.0}
         # マグネット（ときどき動いて、ボールをつかんで投げる）
-        self.magnet = {"x": 237.0, "y": 525.0, "on": 0.0, "next": random.uniform(12, 20),
+        self.magnet = {"x": 237.0, "y": 525.0, "on": 0.0, "next": rnd.uniform(12, 20),
                        "ball": None, "hold": 0.0}
         # 回転ディスク
         self.disc = {"x": 175.0, "y": 690.0, "r": 42.0, "w": 7.0, "angle": 0.0,
@@ -311,7 +316,7 @@ class Table:
 
     # ---- ボール ----
     def launch(self):
-        b = Ball(494.0, 1045 - BALL_R - 1, 0.0, -random.uniform(2300, 2900))
+        b = Ball(494.0, 1045 - BALL_R - 1, 0.0, -rnd.uniform(2300, 2900))
         self.balls.append(b)
         self.events.append(("launch", 1.0))
 
@@ -415,7 +420,7 @@ class Table:
             return False
         self.nudges.append(self.time)
         b.vx += push_x
-        b.vy -= random.uniform(120, 300)
+        b.vy -= rnd.uniform(120, 300)
         self.shake = 1.0
         self.events.append(("nudge", 1.0))
         if len(self.nudges) == 2:
@@ -479,7 +484,7 @@ class Table:
                     math.hypot(b.vx, b.vy) < 1700:
                 b.x, b.y, b.vx, b.vy = sc["x"], sc["y"], 0.0, 0.0
                 b.held = True
-                sc["ball"], sc["t"] = b, random.uniform(1.2, 2.0)
+                sc["ball"], sc["t"] = b, rnd.uniform(1.2, 2.0)
                 self.fx.append(("saucer", b.x, b.y))
                 self.add(2500)
                 self.events.append(("hole", 1.0))
@@ -536,14 +541,14 @@ class Table:
                 sc["ball"], sc["t"] = b, 0.8
                 sc["no_elev"] = True
             else:
-                b.vx, b.vy, b.held = random.uniform(-300, 300), -900.0, False
+                b.vx, b.vy, b.held = rnd.uniform(-300, 300), -900.0, False
             self.events.append(("hole", 1.0))
         elif tr.nxt == "mini":                           # ミニ台に入る
             b.x, b.y = tr.pos(tr.length)
             b.vx, b.vy = -450.0, 60.0
             b.level, b.held = 1, False
             b.mini_t = 0.0
-            b.mini_limit = random.uniform(12, 25)       # この時間がたつとフリッパーが休む
+            b.mini_limit = rnd.uniform(12, 25)       # この時間がたつとフリッパーが休む
             self.say("MINI PLAYFIELD", 1.8)
             self.events.append(("minibump", 1.0))
             self.fx.append(("mini", b.x, b.y))
@@ -627,7 +632,7 @@ class Table:
                 self.fx.append(("vdrop", V["x"], V["y"]))
         if not self.vortex_lit and not any(b.vortex or b.track is self.vfeed
                                            for b in self.balls):
-            if random.random() < dt / 25.0:              # しばらくするとまた点く
+            if rnd.random() < dt / 25.0:              # しばらくするとまた点く
                 self.vortex_lit = True
 
     # ---- ミニ台 ----
@@ -642,9 +647,9 @@ class Table:
                 for lb in self.balls:
                     if lb.locked:
                         lb.locked, lb.held = False, False
-                        lb.mini_t, lb.mini_limit = 0.0, random.uniform(6, 12)
-                        lb.vx = random.uniform(-400, 400)
-                        lb.vy = random.uniform(300, 700)
+                        lb.mini_t, lb.mini_limit = 0.0, rnd.uniform(6, 12)
+                        lb.vx = rnd.uniform(-400, 400)
+                        lb.vy = rnd.uniform(300, 700)
                 self.locks = 0
                 cup["cool"] = 8.0
                 self.events.append(("throw", 1.0))
@@ -664,7 +669,7 @@ class Table:
             for bp in self.mini_bumpers:
                 imp, nx, ny = self.collide_circle(b, bp[0], bp[1], bp[2], 0.6)
                 if imp > 40:
-                    a = math.atan2(ny, nx) + random.uniform(-0.45, 0.45)   # 少しばらつく
+                    a = math.atan2(ny, nx) + rnd.uniform(-0.45, 0.45)   # 少しばらつく
                     self.kick(b, math.cos(a), math.sin(a), 950)
                     bp[3] = 0.15
                     self.add(300)
@@ -706,8 +711,8 @@ class Table:
             # 止まってしまったら少し揺らす
             b.still = b.still + dt if sp < 25 else 0.0
             if b.still > 2.5:
-                b.vx += random.uniform(-500, 500)
-                b.vy -= random.uniform(300, 600)
+                b.vx += rnd.uniform(-500, 500)
+                b.vy -= rnd.uniform(300, 600)
                 b.still = 0.0
             # ミニ台から落ちたら らせんレールへ
             if b.y > 262:
@@ -722,7 +727,7 @@ class Table:
         dr["timer"] -= dt
         if dr["timer"] <= 0:
             dr["want"] = 1.0 - dr["want"]
-            dr["timer"] = random.uniform(5, 11) if dr["want"] > 0.5 else random.uniform(3, 6)
+            dr["timer"] = rnd.uniform(5, 11) if dr["want"] > 0.5 else rnd.uniform(3, 6)
             self.events.append(("door", 1.0))
         dr["open"] += max(-2.5 * dt, min(2.5 * dt, dr["want"] - dr["open"]))
         mt = self.mtarget
@@ -774,7 +779,7 @@ class Table:
         mg["next"] -= dt
         if mg["on"] <= 0 and mg["ball"] is None and mg["next"] <= 0:
             mg["on"] = 5.0
-            mg["next"] = random.uniform(20, 35)
+            mg["next"] = rnd.uniform(20, 35)
             self.say("MAGNET")
             self.fx.append(("magnet", mg["x"], mg["y"]))
             self.events.append(("magnet", 1.0))
@@ -783,8 +788,8 @@ class Table:
             mg["hold"] -= dt
             if mg["hold"] <= 0:                            # 投げる
                 b = mg["ball"]
-                a = math.radians(random.uniform(-165, -15))
-                v = random.uniform(2200, 3200)
+                a = math.radians(rnd.uniform(-165, -15))
+                v = rnd.uniform(2200, 3200)
                 b.vx, b.vy = math.cos(a) * v, math.sin(a) * v
                 b.x += math.cos(a) * 3
                 b.y += math.sin(a) * 3
@@ -820,7 +825,7 @@ class Table:
                 f.pressed = True
                 if f.timer <= 0:
                     f.mode, f.pressed = "idle", False
-                    f.target_t = random.uniform(0.35, 0.95)
+                    f.target_t = rnd.uniform(0.35, 0.95)
                     f.decided = True      # 離したボールはそのまま打つ
                 continue
 
@@ -832,8 +837,8 @@ class Table:
                 # ボールが来たときに一度だけ「止めて持つか」を決める
                 if not getattr(f, "decided", False) and b.vy > -50:
                     f.decided = True
-                    if sp < 900 and random.random() < 0.3:
-                        f.mode, f.timer = "cradle", random.uniform(0.8, 2.5)
+                    if sp < 900 and rnd.random() < 0.3:
+                        f.mode, f.timer = "cradle", rnd.uniform(0.8, 2.5)
                         continue
                 if b.still > 1.2 and f.angle >= f.rest - 0.01:   # 止まったボールは打つ
                     f.mode, f.timer = "flip", 0.25
@@ -843,17 +848,17 @@ class Table:
                     # 速いボールは早めに、遅いボールは狙った位置まで待つ
                     lead = min(45.0, sp * 0.02) * k
                     if d < BALL_R + 22 * k + lead and t >= f.target_t - lead / f.length:
-                        if random.random() < (0.06 if f.level == 0 else 0.22):  # 見送る
+                        if rnd.random() < (0.06 if f.level == 0 else 0.22):  # 見送る
                             f.mode, f.timer = "miss", 0.35
                         else:
                             f.mode = "flip"
-                            f.timer = random.uniform(0.13, 0.3)
+                            f.timer = rnd.uniform(0.13, 0.3)
                             self.events.append(("solenoid", 0.6))
             if f.mode == "flip":
                 f.pressed = True
                 if f.timer <= 0:
                     f.mode, f.pressed = "idle", False
-                    f.target_t = random.uniform(0.35, 0.95)
+                    f.target_t = rnd.uniform(0.35, 0.95)
             elif f.mode == "miss":
                 f.pressed = False
                 if f.timer <= 0:
@@ -895,6 +900,7 @@ class Table:
                 self.add(10000)
                 self.events.append(("reset", 1.0))
         self.time += dt
+        self.steps += 1
         if len(self.fx) > 120:
             del self.fx[:60]
         self.shake *= math.exp(-9 * dt)
@@ -907,7 +913,7 @@ class Table:
         dk["flip"] -= dt
         if dk["flip"] <= 0:                    # ときどき回る向きが変わる
             dk["w"] = -dk["w"]
-            dk["flip"] = random.uniform(10, 20)
+            dk["flip"] = rnd.uniform(10, 20)
         bl_ = self.bell
         bl_["swing"] *= math.exp(-2.5 * dt)
         bl_["ring"] = max(0.0, bl_["ring"] - dt)
@@ -922,8 +928,8 @@ class Table:
                 self.events.append(("doiin", 1.0))
             if sq["t"] <= 0:
                 b = sq["ball"]
-                a = math.radians(random.uniform(185, 230))   # 左〜左上へ
-                v = random.uniform(4200, 5000)               # 高速で打ち出す
+                a = math.radians(rnd.uniform(185, 230))   # 左〜左上へ
+                v = rnd.uniform(4200, 5000)               # 高速で打ち出す
                 b.x += math.cos(a) * 4
                 b.y += math.sin(a) * 4
                 b.vx, b.vy = math.cos(a) * v, math.sin(a) * v
@@ -946,12 +952,12 @@ class Table:
                     self.events.append(("subway", 1.0))
                 else:
                     sc.pop("no_elev", None)
-                    a = math.radians(random.uniform(-150, -118))
-                    v = random.uniform(2100, 2700)
+                    a = math.radians(rnd.uniform(-150, -118))
+                    v = rnd.uniform(2100, 2700)
                     b.vx, b.vy = math.cos(a) * v, math.sin(a) * v
                     b.held = False
                     self.events.append(("kick", 1.0))
-                    self.elev_lit = random.random() < 0.6
+                    self.elev_lit = rnd.random() < 0.6
 
         self.update_toys(dt)
         self.mini_step(dt)
@@ -988,7 +994,7 @@ class Table:
                     if d < 9 and math.hypot(b.vx, b.vy) < 1300:
                         b.x, b.y, b.vx, b.vy = mg["x"], mg["y"], 0.0, 0.0
                         b.held = True
-                        mg["ball"], mg["hold"] = b, random.uniform(0.8, 1.6)
+                        mg["ball"], mg["hold"] = b, rnd.uniform(0.8, 1.6)
                         self.add(2000)
                         self.events.append(("grab", 1.0))
                         continue
@@ -1077,18 +1083,18 @@ class Table:
             sp = math.hypot(b.vx, b.vy)
             b.still = b.still + dt if sp < 25 else 0.0
             if b.still > 0.6 and b.x > LANE_X and b.y > 950:
-                b.vx, b.vy = 0.0, -random.uniform(2300, 2900)
+                b.vx, b.vy = 0.0, -rnd.uniform(2300, 2900)
                 b.still = 0.0
             elif b.still > 3.0 and not (b.y > 870 and 100 < b.x < 380):
-                if not self.nudge(b, random.uniform(-600, 600)):
-                    b.vx += random.uniform(-600, 600)
-                    b.vy -= random.uniform(300, 900)
+                if not self.nudge(b, rnd.uniform(-600, 600)):
+                    b.vx += rnd.uniform(-600, 600)
+                    b.vy -= rnd.uniform(300, 900)
                 b.still = 0.0
             # 真ん中に落ちそうなボールは、ときどき台を揺らして助ける
             if 960 < b.y < 1010 and 200 < b.x < 275 and b.vy > 300:
                 if not b.nudge_checked:
                     b.nudge_checked = True
-                    if random.random() < 0.6:
+                    if rnd.random() < 0.6:
                         self.nudge(b, -380 if b.x < 237 else 380)
             elif b.y < 900:
                 b.nudge_checked = False
@@ -1488,6 +1494,27 @@ class PinballView(QWidget):
         self.gi_blink = 0.0       # 台全体の照明が点滅する時間
         self.lshow, self.lshow_t, self.lshow_len = "", 0.0, 1.0
         self.last_msg, self.msg_age = "", 0.0
+        # リプレイ
+        self.replay_on = st.value("replay", True, type=bool)
+        self.replay = None        # 再生中なら {"end": 終わりの計算回数}
+        self.live = None          # 再生中に預けておく本番の台
+        self.snaps = []           # 少し前の台の写し [(計算回数, 台, 乱数)]
+        self.replay_queue = None
+        self.replay_cool = 0.0
+        self.acc_r = 0.0
+        # カメラ
+        self.cam_mode = st.value("camera", "full")
+        if self.cam_mode not in ("full", "follow", "auto"):
+            self.cam_mode = "full"
+        self.cam = [TW / 2, TH / 2, 1.0]
+        self.focus, self.focus_t = None, 0.0
+        self.auto_follow, self.auto_t = False, 12.0
+        # 通り道の地図（1mm を 2 画素で描きためる）
+        self.map_img = QImage(int(TW * 2), int(TH * 2), QImage.Format_ARGB32_Premultiplied)
+        self.map_img.fill(0)
+        self.map_mode = 0         # 0 = なし、1 = 台に重ねる、2 = 地図だけ
+        self.map_prev = {}
+        self.map_time = 0.0
         self.ripples = []         # 光の波紋 [x, y, 経過時間, 色, 速さ, 強さ]
         self.arcs = []            # 稲妻 [x1, y1, x2, y2, 残り時間]
         self.grid = []            # 台一面の小さなランプ（六角形に並べる）
@@ -1520,6 +1547,8 @@ class PinballView(QWidget):
         st.setValue("trail", self.trail)
         st.setValue("sound", self.sound_on)
         st.setValue("speed", self.speed)
+        st.setValue("replay", self.replay_on)
+        st.setValue("camera", self.cam_mode)
 
     def say(self, text):
         self.msg, self.msg_time = text, 2.0
@@ -1540,6 +1569,8 @@ class PinballView(QWidget):
 
     def watch_variety(self, el):
         """眺めモードでは、ときどきボールの数を変えて飽きないようにする"""
+        if self.replay:
+            return
         self.watch_clock += el
         if self.watch_clock > 150:          # 2分半ごと
             self.watch_clock = 0.0
@@ -1557,26 +1588,154 @@ class PinballView(QWidget):
             self.setCursor(Qt.BlankCursor)
         if self.watch:
             self.watch_variety(el)
-        if not self.paused:
+        self.replay_cool = max(0.0, self.replay_cool - el)
+        if self.replay:                                    # リプレイ中はゆっくり再生
+            self.acc_r += el * 0.35
+            while self.acc_r >= DT:
+                self.table.step(DT)
+                self.acc_r -= DT
+            for b in self.table.balls:
+                b.trail.append((b.x, b.y))
+                if len(b.trail) > 45:
+                    b.trail.pop(0)
+            if self.table.steps >= self.replay["end"]:
+                self.stop_replay()
+        elif not self.paused:
             self.acc += el * self.speed
             steps = 0
             while self.acc >= DT and steps < 3600:
                 self.table.step(DT)
                 self.acc -= DT
                 steps += 1
+                if self.table.steps % 600 == 0:           # 0.5秒ごとに台の写しをとる
+                    self.snaps.append((self.table.steps, copy.deepcopy(self.table),
+                                       rnd.getstate()))
+                    if len(self.snaps) > 12:
+                        self.snaps.pop(0)
             self.sim_time += el
+            self.map_time += el
             for b in self.table.balls:
                 b.trail.append((b.x, b.y))
                 if len(b.trail) > 45:
                     b.trail.pop(0)
+            self.draw_map_step()
+            if self.replay_queue is not None:
+                self.replay_queue[1] -= el
+                if self.replay_queue[1] <= 0:
+                    self.start_replay(self.replay_queue[0])
+                    self.replay_queue = None
+        self.update_camera(el)
         self.update_fx(el)
         ev = self.table.events
         self.table.events = []
-        self.sound.loop("mbmusic", self.sound_on and self.table.mb and not self.paused)
-        if self.sound_on and not self.paused:
+        self.sound.loop("mbmusic", self.sound_on and self.table.mb and not self.paused
+                        and not self.replay)
+        if self.sound_on and not self.paused and not self.replay:
             for name, strength in ev[-6:]:
                 self.sound.play(name, self.sim_time, strength)
         self.update()
+
+    # ---- リプレイ ----
+    def start_replay(self, ev_steps):
+        target = ev_steps - int(2.0 / DT)
+        cand = [sn for sn in self.snaps if sn[0] <= target]
+        if not cand:
+            cand = [sn for sn in self.snaps if sn[0] <= ev_steps - int(1.0 / DT)]
+        if not cand:
+            return
+        steps, tab, state = cand[-1]
+        self.live = (self.table, rnd.getstate(), self.acc)
+        self.table = copy.deepcopy(tab)
+        self.table.events, self.table.fx = [], []
+        for b in self.table.balls:
+            b.trail = []
+        rnd.setstate(state)
+        self.replay = {"end": ev_steps + int(1.0 / DT)}
+        self.acc_r = 0.0
+        self.focus = None
+
+    def stop_replay(self):
+        if not self.replay:
+            return
+        self.table, state, self.acc = self.live
+        rnd.setstate(state)
+        self.live, self.replay = None, None
+        self.focus = None
+
+    # ---- カメラ ----
+    def update_camera(self, el):
+        T = self.table
+        follow = self.cam_mode == "follow"
+        if self.cam_mode == "auto":
+            self.auto_t -= el
+            if self.auto_t <= 0:
+                self.auto_follow = not self.auto_follow
+                self.auto_t = random.uniform(15, 30) if self.auto_follow else random.uniform(10, 20)
+            follow = self.auto_follow and not T.mb
+        if self.replay and self.cam_mode != "full":
+            follow = True
+        balls = T.balls
+        if self.focus not in balls:
+            self.focus = None
+        self.focus_t -= el
+        if balls and (self.focus is None or self.focus_t <= 0):
+            def score(b):
+                sp = math.hypot(b.vx, b.vy)
+                return sp + (800 if b.level or b.vortex or b.ramp_s is not None else 0)
+            self.focus = max(balls, key=score)
+            self.focus_t = 3.0
+        if follow and self.focus is not None:
+            z = 2.2
+            hx, hy = TW / (2 * z), TH / (2 * z)
+            tx = min(max(self.focus.x, hx), TW - hx)
+            ty = min(max(self.focus.y, hy), TH - hy)
+        else:
+            z, tx, ty = 1.0, TW / 2, TH / 2
+        k = 1 - math.exp(-3.5 * el)
+        self.cam[0] += (tx - self.cam[0]) * k
+        self.cam[1] += (ty - self.cam[1]) * k
+        self.cam[2] += (z - self.cam[2]) * k
+
+    # ---- 通り道の地図 ----
+    def draw_map_step(self):
+        p = QPainter(self.map_img)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setCompositionMode(QPainter.CompositionMode_Plus)
+        p.scale(2, 2)
+        seen = {}
+        for b in self.table.balls:
+            if b.track is not None and b.track.hidden:
+                continue
+            key = id(b)
+            prev = self.map_prev.get(key)
+            if prev is not None:
+                d = math.hypot(b.x - prev[0], b.y - prev[1])
+                if 0.3 < d < 150:
+                    sp = d * 60.0                          # だいたいの速さ（mm/s）
+                    hue = int(max(0.0, 220 - sp / 18)) % 360   # 遅いと青、速いと赤
+                    col = QColor.fromHsv(hue, 200, 255, 16)
+                    p.setPen(QPen(col, 2.4, Qt.SolidLine, Qt.RoundCap))
+                    p.drawLine(QPointF(*prev), QPointF(b.x, b.y))
+            seen[key] = (b.x, b.y)
+        p.end()
+        self.map_prev = seen
+
+    def save_map(self):
+        folder = QStandardPaths.writableLocation(QStandardPaths.PicturesLocation) \
+            or os.path.expanduser("~")
+        folder = os.path.join(folder, "pinball-watch")
+        os.makedirs(folder, exist_ok=True)
+        name = "michi-" + QDateTime.currentDateTime().toString("yyyyMMdd-HHmmss") + ".png"
+        img = QImage(self.map_img.size(), QImage.Format_RGB32)
+        img.fill(QColor(0, 0, 0))
+        p = QPainter(img)
+        p.setCompositionMode(QPainter.CompositionMode_Plus)
+        p.drawImage(0, 0, self.map_img)
+        p.drawImage(0, 0, self.map_img)
+        p.end()
+        path = os.path.join(folder, name)
+        img.save(path)
+        self.say(f"地図を保存しました：{path}")
 
     # ---- 演出 ----
     def spark(self, x, y, n, color, speed=500.0, up=False):
@@ -1604,7 +1763,12 @@ class PinballView(QWidget):
                 big = kind in ("jackpot", "mb", "million", "vdrop", "ramp")
                 self.ripples.append([x, y, 0.0, RC[kind], 520.0 if big else 380.0,
                                      1.0 if big else 0.75])
-            if kind in ("bumper", "sling", "post", "target", "minibump") and self.sound_on:
+            if kind in ("jackpot", "mb", "vdrop", "million", "lock") and self.replay_on \
+                    and not self.replay and self.replay_cool <= 0 and self.replay_queue is None:
+                self.replay_queue = [T.steps, 1.4]       # 少し間をおいてスロー再生
+                self.replay_cool = 25.0
+            if kind in ("bumper", "sling", "post", "target", "minibump") and self.sound_on \
+                    and not self.replay:
                 idx = max(0, min(9, int(x / TW * 10)))      # 場所で音の高さが決まる
                 if kind == "post":
                     idx = min(9, idx + 2)
@@ -1614,7 +1778,7 @@ class PinballView(QWidget):
                 for _ in range(4 if kind != "million" else 9):
                     a, b2 = random.sample(pts, 2)
                     self.arcs.append([a[0], a[1], b2[0], b2[1], random.uniform(0.25, 0.6)])
-                if self.sound_on:
+                if self.sound_on and not self.replay:
                     self.sound.play("zap", self.sim_time, 1.0)
             if kind == "million":
                 for k in self.flash:
@@ -1735,12 +1899,14 @@ class PinballView(QWidget):
                 (self.height() - ph - margin * 2) / TH)
         ox = (self.width() - TW * s) / 2
         oy = ph + margin + (self.height() - ph - margin * 2 - TH * s) / 2
-        self.draw_panel(p, th, ox, oy - ph - 6, TW * s, ph)
         p.save()
         sh = self.table.shake
-        p.translate(ox + sh * 7 * math.sin(self.anim * 95),
-                    oy + sh * 4 * math.cos(self.anim * 70))
-        p.scale(s, s)
+        cx, cy, z = self.cam
+        S = s * z                                       # カメラの寄り
+        acx, acy = ox + TW * s / 2, oy + TH * s / 2
+        p.translate(acx - cx * S + sh * 7 * math.sin(self.anim * 95),
+                    acy - cy * S + sh * 4 * math.cos(self.anim * 70))
+        p.scale(S, S)
         T = self.table
 
         path = QPainterPath()
@@ -1866,7 +2032,40 @@ class PinballView(QWidget):
         self.draw_ramp(p, th, T)
         self.draw_upper(p, th, T)
         self.draw_lights_fx(p, th, T)
+        if self.map_mode:                                # 通り道の地図
+            if self.map_mode == 2:
+                p.fillRect(QRectF(-3000, -3000, 7000, 7000), QColor(0, 0, 0))
+            else:
+                p.fillRect(QRectF(-3000, -3000, 7000, 7000), QColor(0, 0, 0, 150))
+            p.setCompositionMode(QPainter.CompositionMode_Plus)
+            for _ in range(2):
+                p.drawImage(QRectF(0, 0, TW, TH), self.map_img)
+            p.setCompositionMode(QPainter.CompositionMode_SourceOver)
         p.restore()
+        if self.cam[2] > 1.01:                           # 寄っているときは、表示器の所を隠す
+            p.fillRect(QRectF(0, 0, self.width(), oy - 4), C(th["bg"]))
+        self.draw_panel(p, th, ox, oy - ph - 6, TW * s, ph)
+        if self.map_mode:
+            p.setPen(QColor(200, 210, 255))
+            p.setFont(QFont("Sans", 10))
+            mm = int(self.map_time)
+            p.drawText(QRectF(ox, oy + 4, TW * s - 8, 20), Qt.AlignRight,
+                       f"通り道の地図  {mm // 3600}時間{mm // 60 % 60}分{mm % 60}秒")
+        if self.replay:                                  # リプレイ中のしるし
+            p.fillRect(QRectF(ox, oy, TW * s, TH * s), QColor(255, 200, 120, 22))
+            p.setPen(QPen(QColor(230, 40, 40), 3))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(QRectF(ox + 2, oy + 2, TW * s - 4, TH * s - 4))
+            if int(self.anim * 2) % 2 == 0:
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(230, 40, 40))
+                p.drawEllipse(QPointF(ox + 22, oy + 24), 8, 8)
+            f = QFont("Sans")
+            f.setPixelSize(20)
+            f.setBold(True)
+            p.setFont(f)
+            p.setPen(QColor(255, 255, 255))
+            p.drawText(QPointF(ox + 38, oy + 31), "REPLAY  スロー再生")
 
         # 時計（眺めモード）
         if self.watch:
@@ -1888,8 +2087,10 @@ class PinballView(QWidget):
         snd = "音 " + ("あり" if self.sound_on else "なし")
         if not self.sound.ok:
             snd = "音 使えません"
+        cam = {"full": "全体", "follow": "追いかけ", "auto": "自動"}[self.cam_mode]
         info = (f"ボール {len(T.balls)}   ヒット {T.hits}   速さ {self.speed:g}倍   "
-                f"{THEMES[self.theme_key]['name']}   {snd}")
+                f"{THEMES[self.theme_key]['name']}   {snd}   カメラ {cam}   "
+                f"リプレイ {'あり' if self.replay_on else 'なし'}")
         if self.paused:
             info += "   一時停止中"
         p.drawText(12, self.height() - 12, info)
@@ -1898,8 +2099,9 @@ class PinballView(QWidget):
             p.setFont(QFont("Sans", 11))
             lines = ["スペース: ボール追加　T: 軌跡　＋/−: 速さ　D: デザイン",
                      "S: 音　W: 眺めモード　P: 一時停止　R: やり直し",
+                     "C: カメラ　Y: リプレイ　M: 通り道の地図　G: 地図を保存",
                      "F11: 全画面　Esc: 終了"]
-            p.fillRect(QRectF(4, 4, 470, 74), QColor(0, 0, 0, 140))
+            p.fillRect(QRectF(4, 4, 490, 96), QColor(0, 0, 0, 140))
             for i, t in enumerate(lines):
                 p.drawText(12, 24 + i * 22, t)
         if self.msg_time > 0:
@@ -2490,7 +2692,23 @@ class PinballView(QWidget):
             return
         self.help_time = 4.0
         self.unsetCursor()
-        if k == Qt.Key_Space:
+        if self.replay and k not in (Qt.Key_C, Qt.Key_M, Qt.Key_G):
+            self.stop_replay()                          # キーを押したらリプレイをやめる
+        if k == Qt.Key_C:
+            order = ["full", "follow", "auto"]
+            self.cam_mode = order[(order.index(self.cam_mode) + 1) % 3]
+            self.say("カメラ: " + {"full": "台全体", "follow": "ボールを追いかける",
+                                    "auto": "自動で切り替え"}[self.cam_mode])
+        elif k == Qt.Key_Y:
+            self.replay_on = not self.replay_on
+            self.say("リプレイ あり" if self.replay_on else "リプレイ なし")
+        elif k == Qt.Key_M:
+            self.map_mode = (self.map_mode + 1) % 3
+            self.say(["通り道の地図: なし", "通り道の地図: 台に重ねる",
+                      "通り道の地図: 地図だけ"][self.map_mode])
+        elif k == Qt.Key_G:
+            self.save_map()
+        elif k == Qt.Key_Space:
             if len(self.table.balls) < 8:
                 self.table.launch()
         elif k == Qt.Key_T:
@@ -2504,6 +2722,7 @@ class PinballView(QWidget):
         elif k == Qt.Key_R:
             self.table = Table()
             self.table.launch()
+            self.snaps, self.replay_queue = [], None
         elif k == Qt.Key_D:
             i = THEME_ORDER.index(self.theme_key)
             self.theme_key = THEME_ORDER[(i + 1) % len(THEME_ORDER)]
