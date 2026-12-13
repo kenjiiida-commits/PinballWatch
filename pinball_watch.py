@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-眺めるピンボール（Pinball Watch） v0.10.0
+眺めるピンボール（Pinball Watch） v0.13.0
 自動で動き続けるピンボールを眺めるためのソフト。
 台の大きさ・ボールの重さ・傾きは実物のピンボール台に合わせています。
   台: 幅 514mm × 奥行 1067mm（20.25 × 42 インチ）
@@ -31,7 +31,7 @@ try:
 except Exception:          # QtMultimedia が入っていないときは音なしで動く
     HAVE_SOUND = False
 
-VERSION = "0.10.0"
+VERSION = "0.13.0"
 
 # 物理の計算だけで使う乱数（リプレイで同じ動きを再現するため、画面の演出用とは分ける）
 rnd = random.Random()
@@ -209,7 +209,7 @@ LAYOUTS = [
     {"name": "流れ星",
      "bumpers": [(268, 308), (226, 441), (113, 460)], "bell": (190, 284),
      "posts": [(213, 680), (326, 599), (109, 618), (375, 565), (268, 680)],
-     "windmill": (286, 768), "disc": (125, 682), "mtarget": (295, 514), "magnet": (318, 558)},
+     "windmill": (286, 768), "disc": (155, 690), "mtarget": (295, 514), "magnet": (318, 558)},
     {"name": "花火",
      "bumpers": [(114, 464), (291, 393), (222, 272)], "bell": (293, 311),
      "posts": [(314, 561), (252, 593), (205, 414), (275, 644), (392, 579)],
@@ -369,6 +369,8 @@ class Table:
         rvx, rvy = b.vx - svx, b.vy - svy
         vn = rvx * nx + rvy * ny
         if vn < 0:
+            if vn > -60:                 # 転がっているだけのときは、こすれて止まらないように
+                fric = 0.0
             tx, ty = rvx - vn * nx, rvy - vn * ny
             rvx = tx * (1 - fric) - rest * vn * nx
             rvy = ty * (1 - fric) - rest * vn * ny
@@ -1225,6 +1227,643 @@ class Table:
 
 
 # ======================================================================
+#  歴史の台（1931年ごろのバガテル、1960年代の電気機械式）
+#  当たり判定やフリッパーの動かし方は、今の台（Table）のものをそのまま使う
+# ======================================================================
+ERA_NAMES = ["今の台", "1931年 バガテル（釘の台）", "1960年代 電気機械式（EM）",
+             "1980年代 電子式（ソリッドステート）"]
+
+
+class EraTable(Table):
+    def __init__(self, era):
+        self.era = era
+        self.balls, self.events, self.fx = [], [], []
+        self.walls, self.kickers, self.flippers = [], [], []
+        self.circles = []         # [x, y, r, 反発, 種類, 光る時間, 番号]
+        self.pockets = []         # 穴 [x, y, 点数, 入っているボール]
+        self.targets = []         # 立っている的 [ax, ay, bx, by, 光る時間, 点いている]
+        self.lanes = []           # 上のレーン [x, 点いている, 光る時間]
+        self.score, self.hits, self.time, self.steps = 0, 0, 0.0, 0
+        self.msg, self.msg_t = "", 0.0
+        self.mb, self.super_time, self.shake = False, 0.0, 0.0
+        self.layout = 0
+        self.next_million = 10 ** 12
+        self.nudges = []
+        self.gate = (TW, 262.0, LANE_X, 300.0)
+        self.launched, self.wait, self.round_over = 0, 0.8, 0.0
+        self.rounds = 1
+        # EM のためのもの
+        self.pulses = []          # これから鳴らす得点のパルス（10/100/1000）
+        self.pulse_t = 0.0
+        self.ball_no, self.game_over, self.credits = 1, 0.0, 0
+        self.match, self.match_t = None, 0.0
+        self.replay_marks = [50000, 70000, 90000]
+        self.lamps = {}           # ランプの名前 → 明るさ（電球はゆっくり点いて消える）
+        self.saucer = None
+        # 電子式のためのもの
+        self.dbanks = []          # ドロップターゲットの列
+        self.spinners = []
+        self.bonus, self.mult = 0, 1
+        self.counting, self.count_t = False, 0.0
+        self.lock_lit, self.locks = False, 0
+        self.spin_lit = False
+        self.hiscore = 250000
+        if era == 1:
+            self.build_bagatelle()
+        elif era == 2:
+            self.build_em()
+        else:
+            self.build_ss()
+
+    # ---- 共通の壁 ----
+    def base_walls(self, bottom=True):
+        w = self.walls
+        cx, cy, r = TW / 2, TW / 2, TW / 2
+        n = 32
+        pts = [(cx + r * math.cos(math.pi + math.pi * i / n),
+                cy + r * math.sin(math.pi + math.pi * i / n)) for i in range(n + 1)]
+        for (ax, ay), (bx, by) in zip(pts, pts[1:]):
+            w.append((ax, ay, bx, by, 3.0, 0.35))
+        w.append((0, cy, 0, TH, 3.0, 0.35))
+        w.append((TW, cy, TW, TH, 3.0, 0.35))
+        w.append((LANE_X, 300, LANE_X, TH, 3.0, 0.35))
+        w.append((LANE_X, 1045, TW, 1045, 3.0, 0.2))
+
+    # ---- 1931年 バガテル ----
+    def build_bagatelle(self):
+        self.base_walls()
+        w = self.walls
+        w.append((0, 960, 205, 1035, 3.0, 0.3))          # 下のじょうご
+        w.append((LANE_X, 960, 269, 1035, 3.0, 0.3))
+        cups = [((110, 420), 100), ((237, 360), 500), ((364, 420), 100),
+                ((170, 590), 200), ((304, 590), 200), ((237, 760), 1000),
+                ((105, 800), 50), ((369, 800), 50)]
+        for (cx, cy), val in cups:
+            self.pockets.append([float(cx), float(cy), val, []])
+            for k in range(10):                          # 上が開いた馬てい形の釘
+                a = math.radians(-10 + k * 22.2)
+                self.circles.append([cx + 24 * math.cos(a), cy + 24 * math.sin(a), 2.5,
+                                     0.35, "pin", 0.0, 0])
+            for side in (-1, 1):                         # 穴へ導くハの字の釘
+                for k in range(4):
+                    f = k / 3
+                    self.circles.append([cx + side * (26 + 26 * f), cy - 18 - 46 * f, 2.5,
+                                         0.35, "pin", 0.0, 0])
+        y, j = 300.0, 0
+        while y < 950:
+            x = 40.0 + (18.0 if j % 2 else 0.0)
+            while x < 440:
+                ok = all(math.hypot(x - c[0][0], y - c[0][1]) > 46 and
+                         not (abs(x - c[0][0]) < 60 and c[0][1] - 80 < y < c[0][1])
+                         for c in cups)
+                ok = ok and not (y > 930 and abs(x - 237) > 150)
+                if ok:
+                    self.circles.append([x, y, 2.5, 0.45, "pin", 0.0, 0])
+                x += 36.0
+            y += 32.0
+            j += 1
+        for k in range(9):                                # 上の飾りの釘
+            a = math.radians(205 + k * 16.25)
+            self.circles.append([237 + 150 * math.cos(a), 257 + 150 * math.sin(a), 2.5,
+                                 0.45, "pin", 0.0, 0])
+
+    # ---- 1960年代 EM ----
+    def build_em(self):
+        self.base_walls()
+        w = self.walls
+        w.append((0, 800, 145, 944, 4.0, 0.4))
+        w.append((LANE_X, 800, LANE_X - 145, 944, 4.0, 0.4))
+        for (ax, ay, bx, by) in [(70, 700, 70, 800), (70, 800, 125, 835),
+                                 (LANE_X - 70, 700, LANE_X - 70, 800),
+                                 (LANE_X - 70, 800, LANE_X - 125, 835)]:
+            w.append((ax, ay, bx, by, 5.0, 0.5))
+        self.kickers = [[70, 700, 125, 835, 0.0], [LANE_X - 70, 700, LANE_X - 125, 835, 0.0]]
+        for x in (178.0, 237.0, 296.0):                   # 上のレーンの仕切り
+            w.append((x, 150, x, 210, 4.0, 0.5))
+        self.lanes = [[207.5, False, 0.0], [266.5, False, 0.0]]
+        for i, (x, y) in enumerate([(170, 330), (304, 330), (237, 440)]):
+            self.circles.append([float(x), float(y), 28.0, 0.6, "pop", 0.0, i])
+        for (x, y) in [(105, 560), (369, 560), (90, 430), (384, 430)]:
+            self.circles.append([float(x), float(y), 9.0, 0.8, "post", 0.0, 0])
+        for y in (510.0, 552.0, 594.0):                   # 立っている的（左右に3つずつ）
+            self.targets.append([22.0, y, 22.0, y + 28, 0.0, False])
+            self.targets.append([LANE_X - 22.0, y, LANE_X - 22.0, y + 28, 0.0, False])
+        self.saucer = {"x": 237.0, "y": 610.0, "ball": None, "t": 0.0, "cool": 0.0}
+        self.flippers = [Flipper(150.0, 958.0, 1), Flipper(324.0, 958.0, -1)]
+
+    # ---- 円の当たり判定を速くする ----
+    def circle_cell(self, b):
+        g = getattr(self, "_cgrid", None)
+        if g is None:
+            g = {}
+            for c in self.circles:
+                m = c[2] + BALL_R + 3.0
+                for cx in range(int((c[0] - m) // self.CELL), int((c[0] + m) // self.CELL) + 1):
+                    for cy in range(int((c[1] - m) // self.CELL), int((c[1] + m) // self.CELL) + 1):
+                        g.setdefault((cx, cy), []).append(c)
+            self._cgrid = g
+        return g.get((int(b.x // self.CELL), int(b.y // self.CELL)), ())
+
+    # ---- EM の得点：モーターが回って、チャイムを1つずつ鳴らす ----
+    def add(self, pts):
+        if self.era != 2:
+            self.score += pts
+            return
+        for unit in (1000, 100, 10):
+            while pts >= unit:
+                self.pulses.append(unit)
+                pts -= unit
+
+    def lamp(self, name, on):
+        self.lamps[name] = (self.lamps.get(name, (0.0, False))[0], on)
+
+    def launch(self):
+        if self.era == 2 and (self.game_over > 0 or self.balls):
+            return
+        if self.era == 3 and (self.game_over > 0 or self.counting or
+                              any(not b.locked for b in self.balls)):
+            return
+        super().launch()
+
+    def rain(self, n=30):
+        for _ in range(n):
+            x, y = rnd.uniform(40, 430), rnd.uniform(60, 280)
+            if all(math.hypot(x - c[0], y - c[1]) > BALL_R + c[2] + 3 for c in self.circles) and \
+                    all(math.hypot(x - o.x, y - o.y) > 2 * BALL_R + 2 for o in self.balls) and \
+                    math.hypot(x - TW / 2, y - TW / 2) < TW / 2 - 20:
+                self.balls.append(Ball(x, y, rnd.uniform(-100, 100), 0.0))
+        self.say("BALL RAIN", 2.5)
+        self.events.append(("knocker", 1.0))
+
+    # ---- 1回分の計算 ----
+    def step(self, dt):
+        self.time += dt
+        self.steps += 1
+        if len(self.fx) > 120:
+            del self.fx[:60]
+        self.shake *= math.exp(-9 * dt)
+        self.msg_t = max(0.0, self.msg_t - dt)
+        for c in self.circles:
+            c[5] = max(0.0, c[5] - dt)
+        for t in self.targets:
+            t[4] = max(0.0, t[4] - dt)
+        for ln in self.lanes:
+            ln[2] = max(0.0, ln[2] - dt)
+        for k in self.kickers:
+            k[4] = max(0.0, k[4] - dt)
+        up, down = (18, 9) if self.era != 3 else (60, 40)     # 電球はゆっくり、80年代は速い
+        for name, (v, on) in list(self.lamps.items()):
+            v += (1.0 - v) * min(1.0, dt * up) if on else -v * min(1.0, dt * down)
+            self.lamps[name] = (v, on)
+        if self.flippers:
+            self.autopilot(dt)
+            for f in self.flippers:
+                f.update(dt)
+        if self.era == 1:
+            self.bagatelle_rules(dt)
+        elif self.era == 2:
+            self.em_rules(dt)
+        else:
+            self.ss_rules(dt)
+        for b in self.balls:
+            if b.held:
+                continue
+            b.py = b.y
+            b.vy += GRAVITY * dt
+            damp = 1 - ROLL_DAMP * dt
+            b.vx *= damp
+            b.vy *= damp
+            b.x += b.vx * dt
+            b.y += b.vy * dt
+            for (ax, ay, bx, by, rad, rest) in self.wall_cell(b):
+                self.collide_seg(b, ax, ay, bx, by, rad, rest)
+            self.collide_gate(b)
+            sp = math.hypot(b.vx, b.vy)
+            for c in self.circle_cell(b):
+                if abs(b.x - c[0]) > c[2] + BALL_R or abs(b.y - c[1]) > c[2] + BALL_R:
+                    continue
+                rest = rubber(c[3], sp) if c[4] == "post" else c[3]
+                imp, nx, ny = self.collide_circle(b, c[0], c[1], c[2], rest)
+                if imp <= 0:
+                    continue
+                if c[4] == "pop" and imp > 40:
+                    self.kick(b, nx, ny, 1700)
+                    c[5] = 0.15
+                    self.hits += 1
+                    if self.era == 3:
+                        self.add(1000)
+                        self.bonus_add()
+                    else:
+                        self.add(100 if self.lamps.get("pops", (0, False))[1] else 10)
+                    self.events.append(("pop", 1.0))
+                    self.fx.append(("bumper", c[0], c[1]))
+                elif c[4] == "pin" and imp > 150:
+                    c[5] = 0.12
+                    self.events.append(("pin", min(1.0, imp / 1500)))
+                elif c[4] == "post" and imp > 400:
+                    self.events.append(("post", 0.6))
+            for k in (self.kickers if 660 < b.y < 870 else ()):
+                imp, nx, ny = self.collide_seg(b, k[0], k[1], k[2], k[3], 5.0, rubber(0.75, sp))
+                if imp > 120:
+                    self.kick(b, nx, ny, 1400)
+                    k[4] = 0.12
+                    self.add(10 if self.era == 2 else 110)
+                    self.events.append(("sling", 1.0))
+                    self.fx.append(("sling", (k[0] + k[2]) / 2, (k[1] + k[3]) / 2))
+            for t in self.targets:
+                if abs(b.x - t[0]) > 25 or not (t[1] - 20 < b.y < t[3] + 20):
+                    continue
+                imp, nx, ny = self.collide_seg(b, t[0], t[1], t[2], t[3], 4.0, 0.4)
+                if imp > 150 and t[4] <= 0:
+                    t[4] = 0.3
+                    t[5] = True
+                    self.add(500)
+                    self.events.append(("relay", 1.0))
+                    self.fx.append(("target", t[0], (t[1] + t[3]) / 2))
+            for bank in self.dbanks:                       # ドロップターゲット
+                for dt_ in bank["t"]:
+                    if dt_[4]:
+                        continue
+                    if not (min(dt_[0], dt_[2]) - 20 < b.x < max(dt_[0], dt_[2]) + 20 and
+                            min(dt_[1], dt_[3]) - 20 < b.y < max(dt_[1], dt_[3]) + 20):
+                        continue
+                    imp, nx, ny = self.collide_seg(b, dt_[0], dt_[1], dt_[2], dt_[3], 4.0, 0.4)
+                    if imp > 150:
+                        dt_[4] = True
+                        self.add(500)
+                        self.bonus_add()
+                        self.events.append(("drop", 1.0))
+                        self.fx.append(("target", (dt_[0] + dt_[2]) / 2, (dt_[1] + dt_[3]) / 2))
+            for spn in self.spinners:                      # スピナー
+                if spn["x1"] < b.x < spn["x2"] and (b.py - spn["y"]) * (b.y - spn["y"]) <= 0 \
+                        and b.py != b.y:
+                    spn["omega"] += abs(b.vy) / 12.0 * (1 if b.vy < 0 else -1)
+            for f in self.flippers:
+                if abs(b.y - f.py) < f.length + 30 and abs(b.x - f.px) < f.length + 30:
+                    self.collide_flipper(b, f)
+            for ln in self.lanes:
+                if abs(b.x - ln[0]) < 20 and (b.py - 180) * (b.y - 180) <= 0 and b.py != b.y:
+                    if not ln[1]:
+                        ln[1] = True
+                    ln[2] = 0.3
+                    self.add(100)
+                    self.events.append(("relay", 0.7))
+            for pk in self.pockets:                        # バガテルの穴（まわりが少しへこんでいる）
+                dpx, dpy = pk[0] - b.x, pk[1] - b.y
+                dp = math.hypot(dpx, dpy)
+                if 0 < dp < 24:
+                    b.vx += dpx / dp * 1800 * dt
+                    b.vy += dpy / dp * 1800 * dt
+                    k_ = math.exp(-5 * dt)
+                    b.vx *= k_
+                    b.vy *= k_
+                if dp < 11 and sp < 900:
+                    b.x, b.y, b.vx, b.vy = pk[0], pk[1], 0.0, 0.0
+                    b.held = True
+                    pk[3].append(b)                        # 2つめが来たら重なって入る
+                    self.add(pk[2])
+                    self.hits += 1
+                    self.events.append(("cup", 1.0))
+                    self.fx.append(("post", pk[0], pk[1]))
+            sc = self.saucer
+            if sc and sc["ball"] is None and sc["cool"] <= 0 and \
+                    math.hypot(b.x - sc["x"], b.y - sc["y"]) < 10 and sp < 1600:
+                b.x, b.y, b.vx, b.vy = sc["x"], sc["y"], 0.0, 0.0
+                b.held = True
+                sc["ball"], sc["t"] = b, 1.6
+                if self.era == 3:
+                    self.ss_saucer(b)
+                else:
+                    self.add(1000)
+                    self.events.append(("relay", 1.0))
+            if sp > MAX_SPEED:
+                b.vx *= MAX_SPEED / sp
+                b.vy *= MAX_SPEED / sp
+            b.still = b.still + dt if sp < 25 else 0.0
+            if b.still > 2.0 and not (b.y > 870 and 100 < b.x < 380):
+                b.vx += rnd.uniform(-400, 400)       # 釘の上で止まったら、台を軽くたたく
+                b.vy -= rnd.uniform(200, 500)
+                b.still = 0.0
+                self.shake = 0.6
+        bl = self.balls
+        for i in range(len(bl)):
+            for j in range(i + 1, len(bl)):
+                a, c = bl[i], bl[j]
+                if a.held or c.held:
+                    continue
+                dx, dy = c.x - a.x, c.y - a.y
+                if dx > 27 or dx < -27 or dy > 27 or dy < -27:
+                    continue
+                d = math.hypot(dx, dy)
+                if 0 < d < 2 * BALL_R:
+                    nx, ny = dx / d, dy / d
+                    ov = (2 * BALL_R - d) / 2
+                    a.x -= nx * ov; a.y -= ny * ov
+                    c.x += nx * ov; c.y += ny * ov
+                    rv = (c.vx - a.vx) * nx + (c.vy - a.vy) * ny
+                    if rv < 0:
+                        j_ = -(1 + 0.9) * rv / 2
+                        a.vx -= j_ * nx; a.vy -= j_ * ny
+                        c.vx += j_ * nx; c.vy += j_ * ny
+        for b in self.balls:                               # 打ち出しレーンで止まったら打ち直す
+            if not b.held and b.x > LANE_X and b.y > 950 and abs(b.vy) < 25:
+                b.vy = -rnd.uniform(2300, 2900)
+        n = len(self.balls)
+        self.balls = [b for b in self.balls if -50 < b.x < TW + 50 and b.y < TH + 40]
+        if len(self.balls) < n:
+            self.events.append(("drain", 0.6))
+            self.on_drain(n - len(self.balls))
+
+    # ---- バガテルの決まり：10球打ったら1回おしまい ----
+    def bagatelle_rules(self, dt):
+        if self.round_over > 0:
+            self.round_over -= dt
+            if self.round_over <= 0:
+                for pk in self.pockets:                     # 穴のボールを下に落とす
+                    for b in pk[3]:
+                        if b in self.balls:
+                            self.balls.remove(b)
+                    pk[3] = []
+                self.score, self.launched, self.wait = 0, 0, 1.0
+                self.rounds += 1
+                self.events.append(("reset", 1.0))
+            return
+        self.wait -= dt
+        if self.launched < 10 and self.wait <= 0 and not any(b.x > LANE_X for b in self.balls):
+            Table.launch(self)
+            self.launched += 1
+            self.wait = rnd.uniform(1.4, 2.4)
+            self.events.append(("spring", 1.0))
+        if self.launched >= 10 and self.wait <= 0 and all(b.held for b in self.balls):
+            self.say(f"{self.score:,} POINTS", 3.5)
+            self.round_over = 3.5
+            self.events.append(("cup", 1.0))
+
+    def on_drain(self, k):
+        if self.era == 3:
+            free = [b for b in self.balls if not b.locked]
+            if self.mb and len(free) <= 1:
+                self.mb = False
+            if not free and not self.counting and self.game_over <= 0:
+                self.counting, self.count_t = True, 0.8      # ボーナスを数える
+                self.say("BONUS", 2.0)
+            return
+        if self.era == 2 and not self.balls and self.game_over <= 0:
+            if self.ball_no >= 5:                          # ゲームオーバー → マッチ
+                self.game_over = 5.0
+                self.match = rnd.randint(0, 9) * 10
+                self.match_t = 1.2
+                self.lamp("game_over", True)
+                self.events.append(("relay", 1.0))
+            else:
+                self.ball_no += 1
+                self.wait = 1.2
+
+    # ---- 1980年代 電子式 ----
+    def build_ss(self):
+        self.base_walls()
+        w = self.walls
+        w.append((0, 800, 145, 944, 4.0, 0.4))
+        w.append((LANE_X, 800, LANE_X - 145, 944, 4.0, 0.4))
+        for (ax, ay, bx, by) in [(70, 700, 70, 800), (70, 800, 125, 835),
+                                 (LANE_X - 70, 700, LANE_X - 70, 800),
+                                 (LANE_X - 70, 800, LANE_X - 125, 835)]:
+            w.append((ax, ay, bx, by, 5.0, 0.5))
+        self.kickers = [[70, 700, 125, 835, 0.0], [LANE_X - 70, 700, LANE_X - 125, 835, 0.0]]
+        for x in (178.0, 237.0, 296.0):
+            w.append((x, 150, x, 210, 4.0, 0.5))
+        self.lanes = [[207.5, False, 0.0], [266.5, False, 0.0]]
+        w.append((420, 400, 420, 640, 3.0, 0.35))          # スピナーのレーンの壁
+        self.spinners = [{"x1": 423.0, "x2": 471.0, "y": 520.0, "angle": 0.0, "omega": 0.0,
+                          "acc": 0.0}]
+        for i, (x, y) in enumerate([(165, 315), (305, 315), (235, 395)]):
+            self.circles.append([float(x), float(y), 26.0, 0.6, "pop", 0.0, i])
+        for (x, y) in [(369, 560), (110, 540)]:
+            self.circles.append([float(x), float(y), 9.0, 0.8, "post", 0.0, 0])
+        self.dbanks = [
+            {"name": "center", "reset": 0.0,
+             "t": [[x0, 505.0, x0 + 22, 505.0, False] for x0 in (176.0, 204.0, 232.0, 260.0)]},
+            {"name": "left", "reset": 0.0,
+             "t": [[26.0, y0, 26.0, y0 + 26, False] for y0 in (430.0, 462.0, 494.0)]},
+        ]
+        self.saucer = {"x": 237.0, "y": 640.0, "ball": None, "t": 0.0, "cool": 0.0}
+        self.flippers = [Flipper(150.0, 958.0, 1), Flipper(324.0, 958.0, -1),
+                         Flipper(60.0, 610.0, 1, 56.0, 8.0, 5.0)]   # 3本目のフリッパー
+        self.ball_no = 1
+        self.wait = 1.0
+        self.say("NEON CITY", 2.5)
+
+    def bonus_add(self, n=1):
+        self.bonus = min(30, self.bonus + n)
+
+    def ss_saucer(self, b):
+        if self.lock_lit and not self.mb:                  # ロック
+            self.lock_lit = False
+            self.locks += 1
+            b.locked = True
+            self.saucer["ball"] = None
+            self.saucer["cool"] = 1.0
+            b.x, b.y = self.saucer["x"] + (self.locks - 1) * 6, self.saucer["y"]
+            if self.locks >= 2:                            # 2つたまったらマルチボール
+                self.locks = 0
+                for lb in self.balls:
+                    if lb.locked:
+                        lb.locked, lb.held = False, False
+                        a = math.radians(rnd.choice([-150, -30]) + rnd.uniform(-15, 15))
+                        v = rnd.uniform(2000, 2700)
+                        lb.vx, lb.vy = math.cos(a) * v, math.sin(a) * v
+                self.saucer["cool"] = 3.0
+                self.mb = True
+                self.add(50000)
+                self.say("MULTI-BALL", 3.0)
+                self.events.append(("ss_mb", 1.0))
+                self.fx.append(("mb", 237, 640))
+            else:
+                self.add(25000)
+                self.say("BALL LOCKED", 2.0)
+                self.events.append(("ss_lock", 1.0))
+                Table.launch(self)
+        else:
+            self.add(5000)
+            self.events.append(("ss_target", 1.0))
+
+    def ss_rules(self, dt):
+        # スピナー：回るたびに点数
+        for spn in self.spinners:
+            spn["omega"] *= math.exp(-1.4 * dt)
+            spn["angle"] += spn["omega"] * dt
+            spn["acc"] += abs(spn["omega"]) * dt
+            while spn["acc"] >= math.pi:
+                spn["acc"] -= math.pi
+                self.add(1000 if self.spin_lit else 100)
+                self.events.append(("ss_spin", 1.0))
+        # 上のレーン：全部点いたら倍率アップ
+        if self.lanes and all(ln[1] for ln in self.lanes):
+            for ln in self.lanes:
+                ln[1] = False
+            if self.mult < 5:
+                self.mult += 1
+                self.say(f"BONUS {self.mult}X", 1.8)
+            self.add(5000)
+            self.events.append(("ss_up", 1.0))
+        # ドロップターゲットの列
+        for bank in self.dbanks:
+            if all(t[4] for t in bank["t"]):
+                bank["reset"] += dt
+                if bank["reset"] > 1.2:
+                    bank["reset"] = 0.0
+                    for t in bank["t"]:
+                        t[4] = False
+                    self.add(25000)
+                    self.bonus_add(3)
+                    if bank["name"] == "center":
+                        self.lock_lit = True
+                        self.say("LOCK IS LIT", 2.0)
+                    else:
+                        self.spin_lit = True
+                        self.say("SPINNER 1000", 2.0)
+                    self.events.append(("ss_up", 1.0))
+        # キックアウト穴（ロックでないとき）
+        sc = self.saucer
+        sc["cool"] = max(0.0, sc["cool"] - dt)
+        if sc["ball"] is not None:
+            sc["t"] -= dt
+            if sc["t"] <= 0:
+                b = sc["ball"]
+                a = math.radians(rnd.choice([-150, -30]) + rnd.uniform(-12, 12))
+                v = rnd.uniform(2200, 2800)
+                b.vx, b.vy, b.held = math.cos(a) * v, math.sin(a) * v, False
+                sc["ball"], sc["cool"] = None, 0.6
+                self.events.append(("kick", 1.0))
+        # ランプ
+        self.lamp("lock", self.lock_lit)
+        self.lamp("spin", self.spin_lit)
+        for i in range(1, 4):
+            self.lamp(f"ball{i}", self.ball_no == i and self.game_over <= 0)
+        for i in range(1, 11):
+            self.lamp(f"bonus{i}", self.bonus >= i)
+        for m in range(2, 6):
+            self.lamp(f"x{m}", self.mult >= m)
+        self.lamp("game_over", self.game_over > 0)
+        # ボーナスの数え上げ（ピッ、ピッ、ピッ）
+        if self.counting:
+            self.count_t -= dt
+            if self.count_t <= 0:
+                if self.bonus > 0:
+                    self.bonus -= 1
+                    self.score += 1000 * self.mult
+                    self.events.append(("ss_bonus", 1.0))
+                    self.count_t = 0.09
+                else:
+                    self.counting = False
+                    self.mult = 1
+                    self.spin_lit = False
+                    if self.ball_no >= 3:                  # ゲームオーバー
+                        self.game_over = 5.0
+                        if self.score > self.hiscore:
+                            self.hiscore = self.score
+                            self.say("HIGH SCORE", 3.0)
+                            self.events.append(("knocker", 1.0))
+                        else:
+                            self.say("GAME OVER", 3.0)
+                        self.events.append(("ss_drain", 1.0))
+                    else:
+                        self.ball_no += 1
+                        self.wait = 1.0
+            return
+        if self.game_over > 0:
+            self.game_over -= dt
+            if self.game_over <= 0:                        # 新しいゲーム
+                self.score, self.ball_no, self.bonus, self.mult = 0, 1, 0, 1
+                self.lock_lit, self.locks = False, 0
+                for lb in list(self.balls):
+                    self.balls.remove(lb)
+                for bank in self.dbanks:
+                    for t in bank["t"]:
+                        t[4] = False
+                self.events.append(("ss_start", 1.0))
+                self.wait = 1.2
+            return
+        if not any(not b.locked for b in self.balls):
+            self.wait -= dt
+            if self.wait <= 0:
+                Table.launch(self)
+                self.events.append(("ss_launch", 1.0))
+                self.wait = 1.0
+
+    # ---- EM の決まり ----
+    def em_rules(self, dt):
+        self.pulse_t -= dt
+        if self.pulses and self.pulse_t <= 0:              # 得点のパルス（チャイム）
+            u = self.pulses.pop(0)
+            before = self.score
+            self.score += u
+            self.events.append((f"chime{u}", 1.0))
+            self.pulse_t = 0.11
+            for m in self.replay_marks:                    # リプレイ点を超えたらノッカー
+                if before < m <= self.score:
+                    self.credits += 1
+                    self.say("REPLAY", 2.0)
+                    self.events.append(("knocker", 1.0))
+        all_lanes = self.lanes and all(ln[1] for ln in self.lanes)
+        self.lamp("pops", bool(all_lanes))
+        if all_lanes and self.super_time <= 0:
+            self.super_time = 15.0
+        if self.super_time > 0:
+            self.super_time -= dt
+            if self.super_time <= 0:
+                for ln in self.lanes:
+                    ln[1] = False
+        all_t = all(t[5] for t in self.targets)
+        self.lamp("special", all_t)
+        sc = self.saucer
+        sc["cool"] = max(0.0, sc["cool"] - dt)
+        if sc["ball"] is not None:
+            sc["t"] -= dt
+            if sc["t"] <= 0:
+                b = sc["ball"]
+                if all_t:                                  # 的が全部点いていたらスペシャル
+                    self.credits += 1
+                    self.say("SPECIAL", 2.0)
+                    self.events.append(("knocker", 1.0))
+                    for t in self.targets:
+                        t[5] = False
+                a = math.radians(rnd.choice([-150, -30]) + rnd.uniform(-12, 12))
+                v = rnd.uniform(2200, 2800)
+                b.vx, b.vy, b.held = math.cos(a) * v, math.sin(a) * v, False
+                sc["ball"], sc["cool"] = None, 0.6
+                self.events.append(("kick", 1.0))
+        for i in range(1, 6):
+            self.lamp(f"ball{i}", self.ball_no == i and self.game_over <= 0)
+        if self.game_over > 0:
+            self.game_over -= dt
+            self.match_t -= dt
+            if self.match_t <= 0 and self.match is not None:
+                self.lamp("match", True)
+                if self.match == self.score % 100:
+                    self.credits += 1
+                    self.events.append(("knocker", 1.0))
+                self.match_t = 99
+            if self.game_over <= 0:                        # 新しいゲーム
+                self.score, self.ball_no = 0, 1
+                self.pulses = []
+                self.lamp("game_over", False)
+                self.lamp("match", False)
+                self.match = None
+                for t in self.targets:
+                    t[5] = False
+                self.events.append(("reset", 1.0))
+                self.wait = 1.0
+            return
+        if not self.balls:
+            self.wait -= dt
+            if self.wait <= 0:
+                Table.launch(self)
+                self.events.append(("relay", 0.6))
+                self.wait = 1.0
+
+
+# ======================================================================
 #  台のデザイン
 # ======================================================================
 THEMES = {
@@ -1467,6 +2106,90 @@ def _note(freq, dur=0.9, rate=22050):
     return out, rate
 
 
+def _chime(freq, dur=1.4, rate=22050):
+    """EM のチャイム（金属の棒をたたく音）"""
+    out = []
+    for i in range(int(dur * rate)):
+        t = i / rate
+        v = math.sin(2 * math.pi * freq * t) * math.exp(-t * 2.2) \
+            + 0.5 * math.sin(2 * math.pi * freq * 2.01 * t) * math.exp(-t * 4) \
+            + 0.25 * math.sin(2 * math.pi * freq * 3.3 * t) * math.exp(-t * 8)
+        out.append(v * 0.5 * min(1.0, t / 0.002))
+    return out, rate
+
+
+def _knocker(rate=22050):
+    """リプレイのノッカー（台の中をゴンとたたく）"""
+    rnd_ = random.Random(2)
+    out = []
+    for i in range(int(0.35 * rate)):
+        t = i / rate
+        v = math.sin(2 * math.pi * (70 - 30 * t) * t) * math.exp(-t * 14) \
+            + (rnd_.random() * 2 - 1) * math.exp(-t * 60) * 0.8
+        out.append(v * 0.95)
+    return out, rate
+
+
+def _relay(dur, freq=1800.0, rate=22050):
+    """リレーのカチッという音"""
+    rnd_ = random.Random(5)
+    out = []
+    for i in range(int(dur * rate)):
+        t = i / rate
+        v = (rnd_.random() * 2 - 1) * 0.6 + math.sin(2 * math.pi * freq * t) * 0.5
+        out.append(v * math.exp(-t * 160) * 0.8)
+    return out, rate
+
+
+def _spring(rate=22050):
+    """打ち出しのばね（ビョン）"""
+    out = []
+    ph = 0.0
+    for i in range(int(0.4 * rate)):
+        t = i / rate
+        f = 300 + 120 * math.sin(2 * math.pi * 18 * t) * math.exp(-t * 6)
+        ph += 2 * math.pi * f / rate
+        out.append(math.sin(ph) * math.exp(-t * 7) * 0.6)
+    return out, rate
+
+
+def _sq_sweep(f0, f1, dur, decay=6.0, vol=0.35, rate=22050):
+    """四角い波で音程をすべらせる（80年代の電子音）"""
+    out = []
+    ph = 0.0
+    n = int(dur * rate)
+    for i in range(n):
+        t = i / rate
+        f = f0 + (f1 - f0) * (i / n)
+        ph += f / rate
+        v = 1.0 if (ph % 1.0) < 0.5 else -1.0
+        out.append(v * vol * math.exp(-t * decay) * min(1.0, t / 0.002))
+    return out, rate
+
+
+def _sq_notes(notes, decay=8.0, vol=0.3, rate=22050):
+    out = []
+    for f, d in notes:
+        o, _ = _sq_sweep(f, f, d, decay, vol, rate)
+        out += o
+    return out, rate
+
+
+def _warble(dur=1.0, rate=22050):
+    out = []
+    ph = 0.0
+    for i in range(int(dur * rate)):
+        t = i / rate
+        f = 600 if int(t * 12) % 2 == 0 else 900
+        ph += f / rate
+        out.append((0.3 if (ph % 1.0) < 0.5 else -0.3) * min(1.0, (dur - t) * 5))
+    return out, rate
+
+
+SS_SOUND = {"pop": "ss_pop", "sling": "ss_sling", "relay": "ss_target", "post": "ss_post",
+            "drop": "ss_target", "kick": "ss_kick", "drain": "ss_drain2", "launch": "ss_launch"}
+
+
 PENTA = [523.3, 587.3, 659.3, 784.0, 880.0, 1046.5, 1174.7, 1318.5, 1568.0, 1760.0]
 
 
@@ -1501,7 +2224,7 @@ def make_sounds():
     }
     files = {}
     for name, (fr, dur, dec, nz) in defs.items():
-        p = os.path.join(SOUND_DIR, f"{name}_v8.wav")
+        p = os.path.join(SOUND_DIR, f"{name}_v12.wav")
         if not os.path.exists(p):
             _write_wav(p, _tone(fr, dur, dec, nz))
         files[name] = p
@@ -1519,6 +2242,31 @@ def make_sounds():
                       ("lock", lambda: _melody([(659.3, 0.1), (880.0, 0.1), (659.3, 0.1),
                                                 (1318.5, 0.35)], decay=6.0)),
                       ("zap", _crackle),
+                      ("chime10", lambda: _chime(2093.0)),
+                      ("chime100", lambda: _chime(1318.5)),
+                      ("chime1000", lambda: _chime(784.0)),
+                      ("knocker", _knocker),
+                      ("relay", lambda: _relay(0.04)),
+                      ("pop", lambda: _melody([(110.0, 0.12)], harm=0.8, decay=25, vol=0.9)),
+                      ("pin", lambda: _relay(0.025, 2600.0)),
+                      ("cup", lambda: _melody([(196.0, 0.2)], harm=0.6, decay=14, vol=0.9)),
+                      ("spring", _spring),
+                      ("ss_pop", lambda: _sq_sweep(700, 180, 0.12, 12)),
+                      ("ss_sling", lambda: _sq_sweep(1200, 900, 0.06, 30)),
+                      ("ss_target", lambda: _sq_sweep(1100, 1900, 0.08, 18)),
+                      ("ss_post", lambda: _sq_sweep(2400, 2400, 0.02, 80, 0.2)),
+                      ("ss_spin", lambda: _sq_sweep(2000, 2000, 0.018, 60, 0.25)),
+                      ("ss_bonus", lambda: _sq_sweep(880, 880, 0.05, 20, 0.3)),
+                      ("ss_up", lambda: _sq_notes([(523, 0.06), (659, 0.06), (784, 0.06),
+                                                   (1047, 0.18)])),
+                      ("ss_mb", _warble),
+                      ("ss_lock", lambda: _sq_notes([(784, 0.12), (523, 0.25)], 5)),
+                      ("ss_drain", lambda: _sq_sweep(800, 90, 0.7, 2.5)),
+                      ("ss_drain2", lambda: _sq_sweep(500, 150, 0.3, 6, 0.25)),
+                      ("ss_start", lambda: _sq_notes([(392, 0.08), (523, 0.08), (659, 0.08),
+                                                      (784, 0.08), (1047, 0.3)], 4)),
+                      ("ss_kick", lambda: _sq_sweep(160, 90, 0.1, 20, 0.4)),
+                      ("ss_launch", lambda: _sq_sweep(200, 1200, 0.3, 4)),
                       ("whirl", _whirl),
                       ("million", lambda: _melody([(523.3, 0.1), (659.3, 0.1), (784.0, 0.1),
                                                    (1046.5, 0.2), (784.0, 0.1), (1046.5, 0.1),
@@ -1529,7 +2277,7 @@ def make_sounds():
                                                   (1568.0, 0.3)], decay=9)),
                       ("combo5", lambda: _melody([(1046.5, 0.07), (1318.5, 0.07),
                                                   (1568.0, 0.07), (2093.0, 0.4)], decay=7))]:
-        p = os.path.join(SOUND_DIR, f"{name}_v8.wav")
+        p = os.path.join(SOUND_DIR, f"{name}_v12.wav")
         if not os.path.exists(p):
             _write_wav(p, gen())
         files[name] = p
@@ -1601,8 +2349,10 @@ FLASHERS = {
 
 
 class PinballView(QWidget):
-    def __init__(self, fullscreen=False, watch=False):
+    def __init__(self, fullscreen=False, watch=False, child=False, era=None, layout=None,
+                 arcade=None, sound=None):
         super().__init__()
+        self.child, self.arcade = child, arcade          # ゲームセンターの中の1台か
         self.setWindowTitle(f"眺めるピンボール v{VERSION}")
         self.resize(560, 1000)
         self.settings = QSettings("iida", "pinball-watch")
@@ -1616,13 +2366,24 @@ class PinballView(QWidget):
         day = QDate.currentDate().toJulianDay()
         self.layout_idx = day % len(LAYOUTS)            # 毎晩ちがう台
         self.palette = PALETTE_SHIFTS[(day // len(LAYOUTS)) % len(PALETTE_SHIFTS)]
-        self.table = Table(self.layout_idx)
-        self.table.say(f"No.{self.layout_idx + 1} {LAYOUTS[self.layout_idx]['name']}", 4.0)
+        self.era = int(st.value("era", 0))
+        if self.era not in (0, 1, 2, 3):
+            self.era = 0
+        if era is not None:
+            self.era = era
+        if layout is not None:
+            self.layout_idx = layout % len(LAYOUTS)
+        self.season_mode = st.value("season", "auto")
+        self.flakes = []          # 季節の飾り（雪・桜・ほたる・もみじ）
+        self.table = self.make_table()
+        if self.era == 0:
+            self.table.say(f"No.{self.layout_idx + 1} {LAYOUTS[self.layout_idx]['name']}", 4.0)
         self.rain_t = random.uniform(400, 800)          # 眺めモードでときどき雨
-        self.table.launch()
+        if not self.era:
+            self.table.launch()
         self.paused = False
         self.acc = 0.0
-        self.help_time = 6.0
+        self.help_time = 6.0 if not child else 0.0
         self.msg, self.msg_time = "", 0.0
         self.watch = False
         self.watch_clock = 0.0
@@ -1631,7 +2392,7 @@ class PinballView(QWidget):
         rnd = random.Random(7)
         self.stars = [(rnd.uniform(0, TW), rnd.uniform(0, TH), rnd.uniform(0.6, 1.8),
                        rnd.randint(60, 200)) for _ in range(140)]
-        self.sound = SoundBox()
+        self.sound = sound if sound is not None else SoundBox()
         self.sparks = []          # 火花 [x, y, vx, vy, 寿命, 色]
         self.flash = {k: 0.0 for k in FLASHERS}
         self.gi_blink = 0.0       # 台全体の照明が点滅する時間
@@ -1649,6 +2410,9 @@ class PinballView(QWidget):
         self.cam_mode = st.value("camera", "full")
         if self.cam_mode not in ("full", "follow", "auto"):
             self.cam_mode = "full"
+        if child:
+            self.cam_mode = "full"
+            self.setFocusPolicy(Qt.NoFocus)
         self.cam = [TW / 2, TH / 2, 1.0]
         self.focus, self.focus_t = None, 0.0
         self.auto_follow, self.auto_t = False, 12.0
@@ -1683,15 +2447,25 @@ class PinballView(QWidget):
         elif fullscreen:
             self.showFullScreen()
 
+    def make_table(self):
+        if self.era:
+            return EraTable(self.era)
+        t = Table(self.layout_idx)
+        return t
+
     # ---- 設定の保存 ----
     def save(self):
+        if self.child:
+            return
         st = self.settings
+        st.setValue("season", self.season_mode)
         st.setValue("theme", self.theme_key)
         st.setValue("trail", self.trail)
         st.setValue("sound", self.sound_on)
         st.setValue("speed", self.speed)
         st.setValue("replay", self.replay_on)
         st.setValue("camera", self.cam_mode)
+        st.setValue("era", self.era)
 
     def say(self, text):
         self.msg, self.msg_time = text, 2.0
@@ -1775,12 +2549,110 @@ class PinballView(QWidget):
         self.update_fx(el)
         ev = self.table.events
         self.table.events = []
-        self.sound.loop("mbmusic", self.sound_on and self.table.mb and not self.paused
-                        and not self.replay)
+        if not self.child:
+            self.sound.loop("mbmusic", self.sound_on and self.table.mb and not self.paused
+                            and not self.replay)
+        self.update_season(el)
         if self.sound_on and not self.paused and not self.replay:
+            ss = isinstance(self.table, EraTable) and self.table.era == 3
             for name, strength in ev[-6:]:
+                if ss:
+                    name = SS_SOUND.get(name, name)      # 80年代は電子音に
+                if self.child:
+                    strength *= 0.55
                 self.sound.play(name, self.sim_time, strength)
         self.update()
+
+    # ---- 季節の飾り ----
+    def season_now(self):
+        if self.season_mode != "auto":
+            return self.season_mode
+        m = QDate.currentDate().month()
+        return {12: "winter", 1: "winter", 2: "winter", 3: "spring", 4: "spring",
+                5: "spring", 6: "summer", 7: "summer", 8: "summer"}.get(m, "autumn")
+
+    def update_season(self, el):
+        sea = self.season_now()
+        if sea == "none":
+            self.flakes = []
+            return
+        target = {"winter": 90, "spring": 45, "summer": 26, "autumn": 32}[sea]
+        first = not self.flakes                            # 最初は台いっぱいに散らす
+        while len(self.flakes) < target:
+            if sea == "summer":                            # ほたるは台のあちこちに
+                fl = [random.uniform(20, LANE_X - 20), random.uniform(150, 900),
+                      random.uniform(-15, 15), random.uniform(-15, 15),
+                      random.uniform(0, 6.3), random.uniform(2.0, 3.2)]
+            else:
+                y0 = random.uniform(-20, TH) if first else -20
+                fl = [random.uniform(-20, TW + 20), y0, 0.0,
+                      {"winter": random.uniform(35, 75), "spring": random.uniform(40, 80),
+                       "autumn": random.uniform(50, 95)}[sea],
+                      random.uniform(0, 6.3), random.uniform(2.2, 4.2)]
+            self.flakes.append(fl)
+        t = self.anim
+        for fl in self.flakes:
+            if sea == "summer":
+                fl[2] += random.uniform(-30, 30) * el
+                fl[3] += random.uniform(-30, 30) * el
+                fl[2] = max(-25, min(25, fl[2]))
+                fl[3] = max(-25, min(25, fl[3]))
+                fl[0] += fl[2] * el
+                fl[1] += fl[3] * el
+            else:
+                sway = {"winter": 18, "spring": 40, "autumn": 30}[sea]
+                fl[0] += math.sin(t * 1.3 + fl[4]) * sway * el
+                fl[1] += fl[3] * el
+                fl[4] += el * (2.5 if sea != "winter" else 0.6)
+        self.flakes = [fl for fl in self.flakes if fl[1] < TH + 20 and -40 < fl[0] < TW + 40]
+        # 夏は、ときどき上で花火
+        if sea == "summer" and random.random() < el / 9.0:
+            x, y = random.uniform(80, 400), random.uniform(60, 200)
+            col = random.choice([(255, 120, 80), (120, 200, 255), (255, 230, 100), (230, 120, 255)])
+            for k in range(36):
+                a = k * math.pi * 2 / 36
+                v = random.uniform(140, 220)
+                self.sparks.append([x, y, math.cos(a) * v, math.sin(a) * v,
+                                    random.uniform(0.7, 1.2), col])
+
+    def draw_season(self, p):
+        sea = self.season_now()
+        if sea == "none" or not self.flakes:
+            return
+        p.setPen(Qt.NoPen)
+        for (x, y, vx, vy, ph, sz) in self.flakes:
+            if sea == "winter":                            # 雪
+                p.setBrush(QColor(255, 255, 255, 200))
+                p.drawEllipse(QPointF(x, y), sz, sz)
+            elif sea == "spring":                          # 桜の花びら
+                p.save()
+                p.translate(x, y)
+                p.rotate(math.degrees(ph))
+                p.setBrush(QColor(255, 190, 215, 220))
+                p.drawEllipse(QPointF(0, 0), sz * 2.2, sz * 1.2)
+                p.restore()
+            elif sea == "autumn":                          # もみじ
+                p.save()
+                p.translate(x, y)
+                p.rotate(math.degrees(ph))
+                leaf = QPainterPath()
+                for k in range(10):
+                    r = sz * 3.2 if k % 2 == 0 else sz * 1.3
+                    a = -math.pi / 2 + k * math.pi / 5
+                    q = QPointF(r * math.cos(a), r * math.sin(a))
+                    leaf.moveTo(q) if k == 0 else leaf.lineTo(q)
+                leaf.closeSubpath()
+                hue = int(ph * 37) % 3
+                p.fillPath(leaf, [QColor(230, 70, 40, 220), QColor(245, 150, 40, 220),
+                                  QColor(220, 190, 60, 220)][hue])
+                p.restore()
+            else:                                          # ほたる
+                a = (math.sin(self.anim * 2.2 + ph) + 1) / 2
+                g = QRadialGradient(x, y, 10)
+                g.setColorAt(0.0, QColor(210, 255, 120, int(230 * a)))
+                g.setColorAt(1.0, QColor(210, 255, 120, 0))
+                p.setBrush(QBrush(g))
+                p.drawEllipse(QPointF(x, y), 10, 10)
 
     # ---- リプレイ ----
     def start_replay(self, ev_steps):
@@ -1915,7 +2787,7 @@ class PinballView(QWidget):
                 self.replay_queue = [T.steps, 1.4]       # 少し間をおいてスロー再生
                 self.replay_cool = 25.0
             if kind in ("bumper", "sling", "post", "target", "minibump") and self.sound_on \
-                    and not self.replay:
+                    and not self.replay and not isinstance(T, EraTable):
                 idx = max(0, min(9, int(x / TW * 10)))      # 場所で音の高さが決まる
                 if kind == "post":
                     idx = min(9, idx + 2)
@@ -2055,6 +2927,584 @@ class PinballView(QWidget):
                     acy - cy * S + sh * 4 * math.cos(self.anim * 70))
         p.scale(S, S)
         T = self.table
+        if isinstance(T, EraTable):
+            self.draw_era(p, th, T)
+        else:
+            self.draw_modern(p, th, T)
+        self.draw_lights_fx(p, th, T)
+        if self.map_mode:                                # 通り道の地図
+            if self.map_mode == 2:
+                p.fillRect(QRectF(-3000, -3000, 7000, 7000), QColor(0, 0, 0))
+            else:
+                p.fillRect(QRectF(-3000, -3000, 7000, 7000), QColor(0, 0, 0, 150))
+            p.setCompositionMode(QPainter.CompositionMode_Plus)
+            for _ in range(2):
+                p.drawImage(QRectF(0, 0, TW, TH), self.map_img)
+            p.setCompositionMode(QPainter.CompositionMode_SourceOver)
+        self.draw_season(p)
+        p.restore()
+        if self.cam[2] > 1.01:                           # 寄っているときは、表示器の所を隠す
+            p.fillRect(QRectF(0, 0, self.width(), oy - 4), C(th["bg"]))
+        self.draw_panel(p, th, ox, oy - ph - 6, TW * s, ph)
+        if self.map_mode:
+            p.setPen(QColor(200, 210, 255))
+            p.setFont(QFont("Sans", 10))
+            mm = int(self.map_time)
+            p.drawText(QRectF(ox, oy + 4, TW * s - 8, 20), Qt.AlignRight,
+                       f"通り道の地図  {mm // 3600}時間{mm // 60 % 60}分{mm % 60}秒")
+        if self.replay:                                  # リプレイ中のしるし
+            p.fillRect(QRectF(ox, oy, TW * s, TH * s), QColor(255, 200, 120, 22))
+            p.setPen(QPen(QColor(230, 40, 40), 3))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(QRectF(ox + 2, oy + 2, TW * s - 4, TH * s - 4))
+            if int(self.anim * 2) % 2 == 0:
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(230, 40, 40))
+                p.drawEllipse(QPointF(ox + 22, oy + 24), 8, 8)
+            f = QFont("Sans")
+            f.setPixelSize(20)
+            f.setBold(True)
+            p.setFont(f)
+            p.setPen(QColor(255, 255, 255))
+            p.drawText(QPointF(ox + 38, oy + 31), "REPLAY  スロー再生")
+
+        # 時計（眺めモード）
+        if self.watch:
+            p.setPen(C(th["text"], 150))
+            f = QFont("Sans")
+            f.setPixelSize(max(28, int(self.height() * 0.07)))
+            p.setFont(f)
+            side = ox - margin
+            if side > self.height() * 0.2:
+                rect = QRectF(0, self.height() * 0.08, ox, self.height() * 0.1)
+            else:
+                rect = QRectF(0, 10, self.width(), self.height() * 0.08)
+            p.drawText(rect, Qt.AlignCenter, QTime.currentTime().toString("HH:mm"))
+            p.end()
+            return
+
+        p.setPen(C(th["text"]))
+        p.setFont(QFont("Sans", 10))
+        snd = "音 " + ("あり" if self.sound_on else "なし")
+        if not self.sound.ok:
+            snd = "音 使えません"
+        cam = {"full": "全体", "follow": "追いかけ", "auto": "自動"}[self.cam_mode]
+        name = ERA_NAMES[T.era] if isinstance(T, EraTable) else \
+            f"No.{T.layout + 1} {LAYOUTS[T.layout]['name']}"
+        if self.child:
+            p.setPen(C(th["text"]))
+            p.setFont(QFont("Sans", 9))
+            p.drawText(QRectF(0, self.height() - 18, self.width(), 16), Qt.AlignCenter, name)
+            p.end()
+            return
+        info = (f"{name}   "
+                f"ボール {len(T.balls)}   ヒット {T.hits}   速さ {self.speed:g}倍   "
+                f"{THEMES[self.theme_key]['name']}   {snd}   カメラ {cam}   "
+                f"リプレイ {'あり' if self.replay_on else 'なし'}")
+        if self.paused:
+            info += "   一時停止中"
+        p.drawText(12, self.height() - 12, info)
+        if self.help_time > 0:
+            p.setPen(QColor(235, 235, 240))
+            p.setFont(QFont("Sans", 11))
+            lines = ["スペース: ボール追加　T: 軌跡　＋/−: 速さ　D: デザイン",
+                     "S: 音　W: 眺めモード　P: 一時停止　R: やり直し",
+                     "C: カメラ　Y: リプレイ　M: 通り道の地図　G: 地図を保存",
+                     "N: 次の台　B: ボールの雨　H: 時代（今・1931・1960年代・1980年代）",
+                     "A: ゲームセンター（台を並べる）　K: 季節",
+                     "F11: 全画面　Esc: 終了"]
+            p.fillRect(QRectF(4, 4, 490, 140), QColor(0, 0, 0, 140))
+            for i, t in enumerate(lines):
+                p.drawText(12, 24 + i * 22, t)
+        if self.msg_time > 0:
+            p.setPen(QColor(255, 255, 255))
+            f = QFont("Sans")
+            f.setPixelSize(22)
+            p.setFont(f)
+            p.drawText(QRectF(0, self.height() * 0.45, self.width(), 40),
+                       Qt.AlignCenter, self.msg)
+        p.end()
+
+    # ---- 歴史の台を描く ----
+    def draw_era(self, p, th, T):
+        path = QPainterPath()
+        path.moveTo(0, TH)
+        path.lineTo(0, TW / 2)
+        path.arcTo(0, 0, TW, TW, 180, -180)
+        path.lineTo(TW, TH)
+        path.closeSubpath()
+        if T.era == 1:
+            self.draw_bagatelle(p, T, path)
+        elif T.era == 2:
+            self.draw_em(p, T, path)
+        else:
+            self.draw_ss(p, T, path)
+        # 軌跡とボール（共通）
+        if self.trail:
+            for b in T.balls:
+                pts = b.trail
+                for i in range(1, len(pts)):
+                    a = int(150 * i / len(pts))
+                    p.setPen(QPen(QColor(255, 240, 200, a), 3, Qt.SolidLine, Qt.RoundCap))
+                    p.drawLine(QPointF(*pts[i - 1]), QPointF(*pts[i]))
+        for b in T.balls:
+            self.draw_ball(p, b.x, b.y, 0)
+
+    def era_grain(self):
+        """木目（一度だけ作っておく）"""
+        if not hasattr(self, "_grain"):
+            r = random.Random(31)
+            lines = []
+            for i in range(70):
+                x0 = r.uniform(-20, TW + 20)
+                amp, ph, fr = r.uniform(2, 9), r.uniform(0, 6.3), r.uniform(0.004, 0.012)
+                pts = [QPointF(x0 + amp * math.sin(y * fr + ph) + 3 * math.sin(y * 0.05 + i), y)
+                       for y in range(0, int(TH) + 20, 20)]
+                lines.append((QPolygonF(pts), r.randint(25, 70)))
+            self._grain = lines
+        return self._grain
+
+    def draw_bagatelle(self, p, T, path):
+        g = QRadialGradient(TW / 2, TH * 0.45, TH * 0.75)
+        g.setColorAt(0.0, QColor(176, 112, 58))
+        g.setColorAt(1.0, QColor(110, 62, 28))
+        p.fillPath(path, QBrush(g))
+        p.save()
+        p.setClipPath(path)
+        for poly, a in self.era_grain():
+            p.setPen(QPen(QColor(70, 35, 12, a), 1.6))
+            p.drawPolyline(poly)
+        # 手描きの飾り：題字と星
+        f = QFont("Serif")
+        f.setPixelSize(34)
+        f.setItalic(True)
+        p.setFont(f)
+        p.setPen(QColor(240, 210, 140, 200))
+        p.drawText(QRectF(0, 95, LANE_X, 50), Qt.AlignCenter, "Bagatelle")
+        f.setPixelSize(18)
+        f.setItalic(False)
+        p.setFont(f)
+        p.drawText(QRectF(0, 140, LANE_X, 30), Qt.AlignCenter, "~ 1931 ~")
+        for (sx, sy) in [(60, 280), (410, 280), (237, 520), (60, 690), (410, 690)]:
+            star = QPainterPath()
+            for k in range(10):
+                rr = 12 if k % 2 == 0 else 5
+                a = -math.pi / 2 + k * math.pi / 5
+                q = QPointF(sx + rr * math.cos(a), sy + rr * math.sin(a))
+                star.moveTo(q) if k == 0 else star.lineTo(q)
+            star.closeSubpath()
+            p.fillPath(star, QColor(235, 200, 120, 130))
+        p.restore()
+        # 穴（点数の輪）
+        cols = {50: (90, 140, 200), 100: (60, 150, 90), 200: (200, 120, 60),
+                500: (190, 60, 60), 1000: (220, 180, 60)}
+        f = QFont("Serif")
+        f.setPixelSize(15)
+        f.setBold(True)
+        p.setFont(f)
+        for (x, y, val, ball) in T.pockets:
+            p.setPen(Qt.NoPen)
+            p.setBrush(C(cols.get(val, (200, 200, 200)), 200))
+            p.drawEllipse(QPointF(x, y), 34, 34)
+            p.setBrush(QColor(40, 20, 8))
+            p.drawEllipse(QPointF(x, y), 14, 14)
+            p.setPen(QColor(255, 245, 220))
+            p.drawText(QRectF(x - 30, y - 34, 60, 18), Qt.AlignCenter, str(val))
+            if len(ball) > 1:
+                p.drawText(QRectF(x - 30, y + 14, 60, 18), Qt.AlignCenter, f"×{len(ball)}")
+        # 壁（木のふち）
+        for (ax, ay, bx, by, rad, rest) in T.walls:
+            p.setPen(QPen(QColor(70, 38, 14), rad * 2 + 4, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QPointF(ax, ay), QPointF(bx, by))
+            p.setPen(QPen(QColor(190, 140, 70), 2, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QPointF(ax, ay), QPointF(bx, by))
+        # 真鍮の釘
+        for c in T.circles:
+            lit = c[5] > 0
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(255, 250, 200) if lit else QColor(214, 170, 70))
+            p.drawEllipse(QPointF(c[0], c[1]), 3.2, 3.2)
+            p.setBrush(QColor(255, 255, 230, 200))
+            p.drawEllipse(QPointF(c[0] - 0.9, c[1] - 0.9), 1.1, 1.1)
+
+    def lamp_v(self, T, name):
+        return T.lamps.get(name, (0.0, False))[0]
+
+    def bulb(self, p, x, y, r, v, col=(255, 196, 90)):
+        """電球のランプ（明るさ v は 0〜1）"""
+        if v > 0.02:
+            g = QRadialGradient(x, y, r * 2.6)
+            g.setColorAt(0.0, C(col, int(170 * v)))
+            g.setColorAt(1.0, C(col, 0))
+            p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(g))
+            p.drawEllipse(QPointF(x, y), r * 2.6, r * 2.6)
+        base = QColor(110, 80, 50)
+        lit = QColor(col[0], col[1], col[2])
+        mix = QColor(int(base.red() + (lit.red() - base.red()) * v),
+                     int(base.green() + (lit.green() - base.green()) * v),
+                     int(base.blue() + (lit.blue() - base.blue()) * v))
+        p.setPen(QPen(QColor(60, 40, 20), 1.2))
+        p.setBrush(mix)
+        p.drawEllipse(QPointF(x, y), r, r)
+
+    def draw_em(self, p, T, path):
+        p.fillPath(path, QColor(238, 228, 200))
+        p.save()
+        p.setClipPath(path)
+        # 1960年代ふうの絵：大きな丸、星、しま
+        p.setPen(Qt.NoPen)
+        for (x, y, r, col) in [(80, 250, 90, (120, 190, 220)), (420, 520, 110, (240, 170, 120)),
+                               (120, 640, 80, (240, 220, 120)), (330, 840, 70, (160, 210, 150)),
+                               (237, 330, 140, (240, 200, 210))]:
+            p.setBrush(C(col, 150))
+            p.drawEllipse(QPointF(x, y), r, r)
+        for i in range(7):
+            p.setBrush(QColor(200, 80, 70, 60) if i % 2 == 0 else QColor(60, 120, 180, 60))
+            p.drawRect(QRectF(0, 890 + i * 12, LANE_X, 6))
+        for (sx, sy, rr) in [(60, 150, 16), (410, 160, 14), (237, 560, 18), (420, 760, 12)]:
+            star = QPainterPath()
+            for k in range(10):
+                r2 = rr if k % 2 == 0 else rr * 0.42
+                a = -math.pi / 2 + k * math.pi / 5
+                q = QPointF(sx + r2 * math.cos(a), sy + r2 * math.sin(a))
+                star.moveTo(q) if k == 0 else star.lineTo(q)
+            star.closeSubpath()
+            p.fillPath(star, QColor(220, 60, 50, 170))
+        f = QFont("Sans")
+        f.setPixelSize(30)
+        f.setBold(True)
+        f.setItalic(True)
+        p.setFont(f)
+        p.setPen(QColor(200, 60, 60, 170))
+        p.drawText(QRectF(0, 64, LANE_X, 40), Qt.AlignCenter, "SPACE AGE 1960")
+        p.restore()
+        # ランプ
+        for i, ln in enumerate(T.lanes):
+            self.bulb(p, ln[0], 232, 8, 1.0 if ln[1] or ln[2] > 0 else 0.0)
+        self.bulb(p, 237, 500, 9, self.lamp_v(T, "pops"), (255, 120, 90))
+        self.bulb(p, 237, 650, 10, self.lamp_v(T, "special"), (255, 90, 90))
+        for t in T.targets:
+            x = t[0] + (22 if t[0] < TW / 2 else -22)
+            self.bulb(p, x, (t[1] + t[3]) / 2, 6, 1.0 if t[5] else 0.0)
+        # 壁（クロームのレール）
+        for (ax, ay, bx, by, rad, rest) in T.walls:
+            p.setPen(QPen(QColor(150, 150, 160), rad * 2, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QPointF(ax, ay), QPointF(bx, by))
+            p.setPen(QPen(QColor(235, 235, 245), 1.5, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QPointF(ax, ay), QPointF(bx, by))
+        for k in T.kickers:                                # 白いゴムと赤い帯
+            p.setPen(QPen(QColor(250, 250, 250), 11, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QPointF(k[0], k[1]), QPointF(k[2], k[3]))
+            p.setPen(QPen(QColor(255, 230, 120) if k[4] > 0 else QColor(210, 50, 50), 4))
+            p.drawLine(QPointF(k[0], k[1]), QPointF(k[2], k[3]))
+        for t in T.targets:
+            p.setPen(QPen(QColor(255, 255, 160) if t[4] > 0 else QColor(240, 190, 40), 9,
+                          Qt.SolidLine, Qt.FlatCap))
+            p.drawLine(QPointF(t[0], t[1]), QPointF(t[2], t[3]))
+        sc = T.saucer
+        p.setPen(QPen(QColor(170, 170, 180), 3))
+        p.setBrush(QColor(30, 30, 30))
+        p.drawEllipse(QPointF(sc["x"], sc["y"]), 16, 16)
+        f = QFont("Sans")
+        f.setPixelSize(11)
+        f.setBold(True)
+        for c in T.circles:
+            x, y, r = c[0], c[1], c[2]
+            if c[4] == "pop":                              # ポップバンパー（赤いかさ）
+                lit = c[5] > 0 or self.lamp_v(T, "pops") > 0.5
+                p.setPen(QPen(QColor(250, 250, 250), 4))
+                p.setBrush(QColor(255, 120, 100) if lit else QColor(200, 40, 40))
+                p.drawEllipse(QPointF(x, y), r, r)
+                p.setBrush(QColor(255, 240, 200) if c[5] > 0 else QColor(250, 245, 235))
+                p.drawEllipse(QPointF(x, y), r * 0.55, r * 0.55)
+                p.setFont(f)
+                p.setPen(QColor(180, 30, 30))
+                p.drawText(QRectF(x - 20, y - 8, 40, 16), Qt.AlignCenter,
+                           "100" if self.lamp_v(T, "pops") > 0.5 else "10")
+            else:                                          # ゴムのポスト
+                p.setPen(QPen(QColor(60, 60, 60), 1.5))
+                p.setBrush(QColor(250, 250, 250))
+                p.drawEllipse(QPointF(x, y), r, r)
+        for fl in T.flippers:                              # 白いフリッパーに赤いゴム
+            ax, ay = fl.point(0)
+            bx, by = fl.point(1)
+            p.setPen(QPen(QColor(200, 40, 40), fl.r0 * 2 + 2, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QPointF(ax, ay), QPointF(bx, by))
+            p.setPen(QPen(QColor(250, 250, 245), fl.r0 * 2 - 4, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QPointF(ax, ay), QPointF(bx, by))
+
+    # ---- 1980年代 電子式を描く ----
+    def draw_ss(self, p, T, path):
+        g = QRadialGradient(TW / 2, 300, TH)
+        g.setColorAt(0.0, QColor(46, 18, 70))
+        g.setColorAt(1.0, QColor(8, 4, 22))
+        p.fillPath(path, QBrush(g))
+        p.save()
+        p.setClipPath(path)
+        # 沈む太陽（しま模様）と、遠くへのびる格子
+        sun = QRadialGradient(237, 300, 95)
+        sun.setColorAt(0.0, QColor(255, 220, 90))
+        sun.setColorAt(1.0, QColor(255, 60, 140))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(sun))
+        p.drawEllipse(QPointF(237, 300), 95, 95)
+        for i in range(6):
+            p.fillRect(QRectF(130, 318 + i * 13, 220, 4 + i), QColor(30, 10, 50))
+        p.fillRect(QRectF(0, 395, TW, 600), QColor(20, 6, 40))
+        for (x0, h) in [(20, 40), (60, 70), (95, 30), (130, 55), (330, 60), (365, 35), (400, 80),
+                        (440, 45)]:
+            p.fillRect(QRectF(x0, 395 - h, 30, h), QColor(14, 6, 30))
+            for wy in range(int(395 - h) + 6, 392, 10):
+                if (wy + x0) % 3:
+                    p.fillRect(QRectF(x0 + 6, wy, 4, 3), QColor(255, 210, 120, 150))
+        p.setPen(QPen(QColor(255, 60, 200, 110), 1.5))
+        for k in range(-10, 11):
+            p.drawLine(QPointF(237 + k * 6, 395), QPointF(237 + k * 70, 1100))
+        y = 400.0
+        step = 6.0
+        while y < 1100:
+            p.drawLine(QPointF(0, y), QPointF(TW, y))
+            step *= 1.18
+            y += step
+        f = QFont("Sans")
+        f.setPixelSize(32)
+        f.setBold(True)
+        f.setItalic(True)
+        p.setFont(f)
+        p.setPen(QColor(80, 240, 255))
+        p.drawText(QRectF(0, 90, LANE_X, 40), Qt.AlignCenter, "NEON CITY")
+        f.setPixelSize(16)
+        p.setFont(f)
+        p.setPen(QColor(255, 120, 220))
+        p.drawText(QRectF(0, 128, LANE_X, 24), Qt.AlignCenter, "1982")
+        p.restore()
+        attract = T.game_over > 0
+        ch = int(self.anim * 12)
+        # 差し込みランプ（四角・矢印）
+        def ins(x, y, on, col, shape="round", r=7):
+            if attract:
+                on = (int(x / 30 + y / 40) + ch) % 5 == 0
+            path2 = QPainterPath()
+            if shape == "arrow":
+                path2.moveTo(x - 12, y + 8)
+                path2.lineTo(x, y - 8)
+                path2.lineTo(x + 12, y + 8)
+                path2.lineTo(x, y + 2)
+                path2.closeSubpath()
+            else:
+                path2.addEllipse(QPointF(x, y), r, r)
+            if on:
+                p.setPen(Qt.NoPen)
+                p.setBrush(C(col, 80))
+                p.drawEllipse(QPointF(x, y), r * 2.2, r * 2.2)
+                p.fillPath(path2, C(col))
+            else:
+                p.fillPath(path2, C(col, 55))
+        for ln in T.lanes:
+            ins(ln[0], 232, ln[1] or ln[2] > 0, (80, 240, 255))
+        for i in range(10):                                # ボーナスのはしご
+            ins(152 + i * 19, 872, self.lamp_v(T, f"bonus{i + 1}") > 0.5, (255, 200, 60), r=6)
+        for j, m in enumerate(range(2, 6)):
+            ins(182 + j * 37, 900, self.lamp_v(T, f"x{m}") > 0.5, (255, 80, 160), r=8)
+        for k in range(3):
+            ins(229, 575 + k * 18, T.lock_lit and (ch + k) % 3 == 0, (80, 255, 140), "arrow")
+        for k in range(3):
+            ins(446, 690 - k * 20, T.spin_lit and (ch + k) % 3 == 0, (255, 140, 60), "arrow")
+        ins(237, 680, T.lock_lit, (80, 255, 140), r=9)
+        # 壁（ネオンのふち）
+        for (ax, ay, bx, by, rad, rest) in T.walls:
+            p.setPen(QPen(QColor(60, 200, 255, 90), rad * 2 + 5, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QPointF(ax, ay), QPointF(bx, by))
+            p.setPen(QPen(QColor(200, 240, 255), 2, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QPointF(ax, ay), QPointF(bx, by))
+        for k in T.kickers:
+            p.setPen(QPen(QColor(255, 240, 120) if k[4] > 0 else QColor(255, 60, 160), 10,
+                          Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QPointF(k[0], k[1]), QPointF(k[2], k[3]))
+        for bank in T.dbanks:                              # ドロップターゲット
+            for t in bank["t"]:
+                if t[4]:
+                    p.setPen(QPen(QColor(80, 60, 100), 3))
+                else:
+                    p.setPen(QPen(QColor(255, 220, 60), 8, Qt.SolidLine, Qt.FlatCap))
+                p.drawLine(QPointF(t[0], t[1]), QPointF(t[2], t[3]))
+        for spn in T.spinners:                             # スピナー
+            hw = (spn["x2"] - spn["x1"]) / 2
+            hh = 2 + 9 * abs(math.cos(spn["angle"]))
+            p.setPen(QPen(QColor(40, 40, 40), 1))
+            p.setBrush(QColor(255, 160, 80) if T.spin_lit else QColor(220, 225, 235))
+            p.drawRect(QRectF(spn["x1"] + 2, spn["y"] - hh / 2, hw * 2 - 4, hh))
+        sc = T.saucer
+        p.setPen(QPen(QColor(80, 255, 140) if T.lock_lit else QColor(150, 150, 170), 3))
+        p.setBrush(QColor(0, 0, 0))
+        p.drawEllipse(QPointF(sc["x"], sc["y"]), 16, 16)
+        for c in T.circles:
+            x, y, r = c[0], c[1], c[2]
+            if c[4] == "pop":
+                lit = c[5] > 0
+                p.setPen(QPen(QColor(255, 255, 255) if lit else QColor(120, 220, 255), 3))
+                p.setBrush(QColor(255, 80, 200) if lit else QColor(40, 40, 90))
+                p.drawEllipse(QPointF(x, y), r, r)
+                g2 = QRadialGradient(x - 5, y - 5, r * 0.7)
+                g2.setColorAt(0.0, QColor(255, 255, 255))
+                g2.setColorAt(1.0, QColor(150, 160, 190))
+                p.setBrush(QBrush(g2))
+                p.setPen(Qt.NoPen)
+                p.drawEllipse(QPointF(x, y), r * 0.55, r * 0.55)
+            else:
+                p.setPen(QPen(QColor(255, 80, 200), 2))
+                p.setBrush(QColor(250, 250, 250))
+                p.drawEllipse(QPointF(x, y), r, r)
+        for fl in T.flippers:
+            ax, ay = fl.point(0)
+            bx, by = fl.point(1)
+            p.setPen(QPen(QColor(250, 250, 250), fl.r0 * 2, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QPointF(ax, ay), QPointF(bx, by))
+            p.setPen(QPen(QColor(255, 60, 160), fl.r0 * 2 - 5, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QPointF(ax, ay), QPointF(bx, by))
+
+    # ---- 7セグメントの数字 ----
+    def seg7(self, p, x, y, w, h, ch, col):
+        segs = {"0": "abcdef", "1": "bc", "2": "abdeg", "3": "abcdg", "4": "bcfg", "5": "acdfg",
+                "6": "acdefg", "7": "abc", "8": "abcdefg", "9": "abcdfg", " ": "", "-": "g"}
+        on = segs.get(ch, "")
+        t = max(2.0, w * 0.16)
+        sk = w * 0.12                                      # すこし斜めにする
+        def P_(px, py):
+            return QPointF(x + px + sk * (1 - py / h), y + py)
+        pos = {
+            "a": [(t, 0), (w - t, 0), (w - 2 * t, t), (2 * t, t)],
+            "d": [(2 * t, h - t), (w - 2 * t, h - t), (w - t, h), (t, h)],
+            "g": [(t, h / 2), (2 * t, h / 2 - t / 2), (w - 2 * t, h / 2 - t / 2), (w - t, h / 2),
+                  (w - 2 * t, h / 2 + t / 2), (2 * t, h / 2 + t / 2)],
+            "f": [(0, t), (t, 2 * t), (t, h / 2 - t), (0, h / 2 - t / 2)],
+            "b": [(w, t), (w, h / 2 - t / 2), (w - t, h / 2 - t), (w - t, 2 * t)],
+            "e": [(0, h / 2 + t / 2), (t, h / 2 + t), (t, h - 2 * t), (0, h - t)],
+            "c": [(w, h / 2 + t / 2), (w, h - t), (w - t, h - 2 * t), (w - t, h / 2 + t)],
+        }
+        p.setPen(Qt.NoPen)
+        for name, pts in pos.items():
+            poly = QPolygonF([P_(a, b) for a, b in pts])
+            p.setBrush(C(col) if name in on else C(col, 22))
+            p.drawPolygon(poly)
+
+    def draw_ss_panel(self, p, x, y, w, h):
+        T = self.table
+        p.setPen(QPen(QColor(60, 60, 70), 2))
+        p.setBrush(QColor(5, 5, 8))
+        p.drawRoundedRect(QRectF(x, y, w, h), 6, 6)
+        col = (255, 90, 40)
+        if T.msg_t > 0 and int(self.anim * 6) % 2 == 0 and T.msg:
+            f = QFont("Sans")
+            f.setPixelSize(int(h * 0.5))
+            f.setBold(True)
+            p.setFont(f)
+            p.setPen(C(col))
+            p.drawText(QRectF(x, y, w * 0.72, h), Qt.AlignCenter, T.msg)
+        else:
+            sc = T.score if not T.counting else T.score
+            txt = f"{sc:7d}"[-7:]
+            dw = min(h * 0.42, w * 0.075)
+            for i, ch in enumerate(txt):
+                self.seg7(p, x + 10 + i * dw * 1.3, y + h * 0.14, dw, h * 0.72, ch, col)
+        # 小さな表示：ボール・ボーナス
+        sx = x + w * 0.74
+        sw = h * 0.2
+        f2 = QFont("Sans")
+        f2.setPixelSize(max(9, int(h * 0.18)))
+        f2.setBold(True)
+        p.setFont(f2)
+        p.setPen(C(col, 200))
+        p.drawText(QPointF(sx, y + h * 0.3), "BALL")
+        p.drawText(QPointF(sx, y + h * 0.78), "BONUS")
+        self.seg7(p, sx + h * 0.55, y + h * 0.1, sw, h * 0.32, str(T.ball_no), col)
+        btxt = f"{T.bonus:2d}"
+        for i, ch in enumerate(btxt):
+            self.seg7(p, sx + h * 0.72 + i * sw * 1.3, y + h * 0.56, sw, h * 0.32, ch, col)
+        p.setPen(C(col, 220))
+        p.drawText(QPointF(sx + h * 0.72 + sw * 2.8, y + h * 0.82), f"×{T.mult}")
+
+    # ---- 歴史の台の表示（得点の窓） ----
+    def draw_era_panel(self, p, x, y, w, h):
+        T = self.table
+        if T.era == 3:
+            self.draw_ss_panel(p, x, y, w, h)
+            return
+        if T.era == 1:                                     # 木の札
+            p.setPen(QPen(QColor(70, 38, 14), 3))
+            p.setBrush(QColor(150, 95, 45))
+            p.drawRoundedRect(QRectF(x, y, w, h), 6, 6)
+            f = QFont("Serif")
+            f.setPixelSize(int(h * 0.42))
+            f.setBold(True)
+            p.setFont(f)
+            p.setPen(QColor(255, 235, 180))
+            msg = T.msg if T.msg_t > 0 else f"Round {T.rounds}   ·   {T.score:,}"
+            p.drawText(QRectF(x + 10, y, w - 20, h), Qt.AlignVCenter | Qt.AlignLeft, msg)
+            f.setPixelSize(int(h * 0.3))
+            p.setFont(f)
+            p.drawText(QRectF(x + 10, y, w - 20, h), Qt.AlignVCenter | Qt.AlignRight,
+                       f"{min(T.launched, 10)}/10")
+            return
+        # EM：裏のガラスと、数字の書かれたドラム（スコアリール）
+        p.setPen(QPen(QColor(120, 20, 20), 3))
+        p.setBrush(QColor(25, 10, 30))
+        p.drawRoundedRect(QRectF(x, y, w, h), 6, 6)
+        digits = f"{T.score % 1000000:06d}"
+        if not hasattr(self, "reels") or len(self.reels) != 6:
+            self.reels = [0.0] * 6
+        rw = min(h * 0.62, w * 0.075)
+        rx0 = x + w * 0.27
+        f = QFont("Sans")
+        f.setPixelSize(int(h * 0.55))
+        f.setBold(True)
+        for i, ch in enumerate(digits):
+            tgt = int(ch)
+            cur = self.reels[i]
+            diff = (tgt - cur) % 10
+            if diff > 0.001:                               # ドラムがくるっと回る
+                cur = (cur + min(diff, 0.35)) % 10
+                self.reels[i] = cur
+            rx = rx0 + i * rw * 1.1
+            p.save()
+            rect = QRectF(rx, y + h * 0.12, rw, h * 0.76)
+            p.setClipRect(rect)
+            p.fillRect(rect, QColor(240, 238, 230))
+            p.setFont(f)
+            p.setPen(QColor(20, 20, 20))
+            base = int(cur)
+            frac = cur - base
+            for k in (0, 1):
+                d = (base + k) % 10
+                ty = rect.y() + (k - frac) * rect.height()
+                p.drawText(QRectF(rect.x(), ty, rect.width(), rect.height()), Qt.AlignCenter, str(d))
+            p.restore()
+            p.setPen(QPen(QColor(80, 80, 80), 1))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(rect)
+        # 小さなランプの文字
+        f2 = QFont("Sans")
+        f2.setPixelSize(max(9, int(h * 0.2)))
+        f2.setBold(True)
+        p.setFont(f2)
+        def lamp_text(tx, ty, text, v):
+            p.setPen(QColor(255, 200, 90) if v > 0.5 else QColor(90, 60, 50))
+            p.drawText(QPointF(tx, ty), text)
+        lamp_text(x + 8, y + h * 0.38, "BALL", 1.0)
+        for i in range(1, 6):
+            lamp_text(x + 8 + h * 0.62 + (i - 1) * h * 0.16, y + h * 0.38, str(i),
+                      self.lamp_v(T, f"ball{i}"))
+        lamp_text(x + 8, y + h * 0.8, "GAME OVER", self.lamp_v(T, "game_over"))
+        mt = f"MATCH {T.match:02d}" if T.match is not None and self.lamp_v(T, "match") > 0.5 \
+            else "MATCH"
+        lamp_text(rx0 + rw * 6.7, y + h * 0.38, mt, self.lamp_v(T, "match"))
+        lamp_text(rx0 + rw * 6.7, y + h * 0.8, f"CREDITS {T.credits}", 1.0)
+        if T.msg_t > 0 and int(self.anim * 6) % 2 == 0:
+            lamp_text(x + w * 0.5 - h * 0.6, y + h * 0.98, T.msg, 1.0)
+
+    # ---- 今の台を描く ----
+    def draw_modern(self, p, th, T):
 
         path = QPainterPath()
         path.moveTo(0, TH)
@@ -2178,92 +3628,12 @@ class PinballView(QWidget):
             p.drawEllipse(QPointF(b.x, b.y), BALL_R, BALL_R)
         self.draw_ramp(p, th, T)
         self.draw_upper(p, th, T)
-        self.draw_lights_fx(p, th, T)
-        if self.map_mode:                                # 通り道の地図
-            if self.map_mode == 2:
-                p.fillRect(QRectF(-3000, -3000, 7000, 7000), QColor(0, 0, 0))
-            else:
-                p.fillRect(QRectF(-3000, -3000, 7000, 7000), QColor(0, 0, 0, 150))
-            p.setCompositionMode(QPainter.CompositionMode_Plus)
-            for _ in range(2):
-                p.drawImage(QRectF(0, 0, TW, TH), self.map_img)
-            p.setCompositionMode(QPainter.CompositionMode_SourceOver)
-        p.restore()
-        if self.cam[2] > 1.01:                           # 寄っているときは、表示器の所を隠す
-            p.fillRect(QRectF(0, 0, self.width(), oy - 4), C(th["bg"]))
-        self.draw_panel(p, th, ox, oy - ph - 6, TW * s, ph)
-        if self.map_mode:
-            p.setPen(QColor(200, 210, 255))
-            p.setFont(QFont("Sans", 10))
-            mm = int(self.map_time)
-            p.drawText(QRectF(ox, oy + 4, TW * s - 8, 20), Qt.AlignRight,
-                       f"通り道の地図  {mm // 3600}時間{mm // 60 % 60}分{mm % 60}秒")
-        if self.replay:                                  # リプレイ中のしるし
-            p.fillRect(QRectF(ox, oy, TW * s, TH * s), QColor(255, 200, 120, 22))
-            p.setPen(QPen(QColor(230, 40, 40), 3))
-            p.setBrush(Qt.NoBrush)
-            p.drawRect(QRectF(ox + 2, oy + 2, TW * s - 4, TH * s - 4))
-            if int(self.anim * 2) % 2 == 0:
-                p.setPen(Qt.NoPen)
-                p.setBrush(QColor(230, 40, 40))
-                p.drawEllipse(QPointF(ox + 22, oy + 24), 8, 8)
-            f = QFont("Sans")
-            f.setPixelSize(20)
-            f.setBold(True)
-            p.setFont(f)
-            p.setPen(QColor(255, 255, 255))
-            p.drawText(QPointF(ox + 38, oy + 31), "REPLAY  スロー再生")
-
-        # 時計（眺めモード）
-        if self.watch:
-            p.setPen(C(th["text"], 150))
-            f = QFont("Sans")
-            f.setPixelSize(max(28, int(self.height() * 0.07)))
-            p.setFont(f)
-            side = ox - margin
-            if side > self.height() * 0.2:
-                rect = QRectF(0, self.height() * 0.08, ox, self.height() * 0.1)
-            else:
-                rect = QRectF(0, 10, self.width(), self.height() * 0.08)
-            p.drawText(rect, Qt.AlignCenter, QTime.currentTime().toString("HH:mm"))
-            p.end()
-            return
-
-        p.setPen(C(th["text"]))
-        p.setFont(QFont("Sans", 10))
-        snd = "音 " + ("あり" if self.sound_on else "なし")
-        if not self.sound.ok:
-            snd = "音 使えません"
-        cam = {"full": "全体", "follow": "追いかけ", "auto": "自動"}[self.cam_mode]
-        info = (f"No.{T.layout + 1} {LAYOUTS[T.layout]['name']}   "
-                f"ボール {len(T.balls)}   ヒット {T.hits}   速さ {self.speed:g}倍   "
-                f"{THEMES[self.theme_key]['name']}   {snd}   カメラ {cam}   "
-                f"リプレイ {'あり' if self.replay_on else 'なし'}")
-        if self.paused:
-            info += "   一時停止中"
-        p.drawText(12, self.height() - 12, info)
-        if self.help_time > 0:
-            p.setPen(QColor(235, 235, 240))
-            p.setFont(QFont("Sans", 11))
-            lines = ["スペース: ボール追加　T: 軌跡　＋/−: 速さ　D: デザイン",
-                     "S: 音　W: 眺めモード　P: 一時停止　R: やり直し",
-                     "C: カメラ　Y: リプレイ　M: 通り道の地図　G: 地図を保存",
-                     "N: 次の台　B: ボールの雨",
-                     "F11: 全画面　Esc: 終了"]
-            p.fillRect(QRectF(4, 4, 490, 118), QColor(0, 0, 0, 140))
-            for i, t in enumerate(lines):
-                p.drawText(12, 24 + i * 22, t)
-        if self.msg_time > 0:
-            p.setPen(QColor(255, 255, 255))
-            f = QFont("Sans")
-            f.setPixelSize(22)
-            p.setFont(f)
-            p.drawText(QRectF(0, self.height() * 0.45, self.width(), 40),
-                       Qt.AlignCenter, self.msg)
-        p.end()
 
     # ---- 得点パネル（昔のドットの表示器ふう） ----
     def draw_panel(self, p, th, x, y, w, h):
+        if isinstance(self.table, EraTable):
+            self.draw_era_panel(p, x, y, w, h)
+            return
         p.setPen(QPen(C(th["dmd"], 90), 2))
         p.setBrush(QColor(14, 8, 4))
         p.drawRoundedRect(QRectF(x, y, w, h), 8, 8)
@@ -2731,8 +4101,8 @@ class PinballView(QWidget):
             p.setPen(QPen(C(sp[5], a), 2.5, Qt.SolidLine, Qt.RoundCap))
             p.drawLine(QPointF(sp[0], sp[1]), QPointF(sp[0] - sp[2] * 0.02, sp[1] - sp[3] * 0.02))
         p.setCompositionMode(QPainter.CompositionMode_SourceOver)
-        # ドーム本体
-        for k, (x, y, col) in FLASHERS.items():
+        # ドーム本体（今の台だけ）
+        for k, (x, y, col) in (FLASHERS.items() if not isinstance(T, EraTable) else ()):
             f = self.flash[k]
             g = QRadialGradient(x - 3, y - 4, 13)
             g.setColorAt(0.0, QColor(255, 255, 255) if f > 0.3 else C(col, 230))
@@ -2835,6 +4205,18 @@ class PinballView(QWidget):
     # ---- キー操作 ----
     def keyPressEvent(self, e):
         k = e.key()
+        if self.child and self.arcade is not None:
+            self.arcade.keyPressEvent(e)
+            return
+        if k == Qt.Key_A and not self.watch:
+            open_arcade(self)
+            return
+        if k == Qt.Key_K:
+            self.season_mode = next_season(self.season_mode)
+            self.flakes = []
+            self.say("季節: " + SEASON_NAMES[self.season_mode])
+            self.save()
+            return
         if self.watch:
             # 眺めモード中は Esc / W / Q で抜ける。他のキーは無視
             if k in (Qt.Key_Escape, Qt.Key_W, Qt.Key_Q):
@@ -2858,7 +4240,17 @@ class PinballView(QWidget):
                       "通り道の地図: 地図だけ"][self.map_mode])
         elif k == Qt.Key_G:
             self.save_map()
+        elif k == Qt.Key_H:                               # 時代をかえる
+            self.era = (self.era + 1) % 4
+            self.table = self.make_table()
+            if not self.era:
+                self.table.launch()
+            self.snaps, self.replay_queue = [], None
+            self.map_img.fill(0)
+            self.map_time = 0.0
+            self.say("時代: " + ERA_NAMES[self.era])
         elif k == Qt.Key_N:                               # 次の台
+            self.era = 0
             self.layout_idx = (self.layout_idx + 1) % len(LAYOUTS)
             self.table = Table(self.layout_idx)
             self.table.launch()
@@ -2879,8 +4271,9 @@ class PinballView(QWidget):
         elif k == Qt.Key_P:
             self.paused = not self.paused
         elif k == Qt.Key_R:
-            self.table = Table(self.layout_idx)
-            self.table.launch()
+            self.table = self.make_table()
+            if not self.era:
+                self.table.launch()
             self.snaps, self.replay_queue = [], None
         elif k == Qt.Key_D:
             i = THEME_ORDER.index(self.theme_key)
@@ -2906,6 +4299,10 @@ class PinballView(QWidget):
                 self.close()
         self.save()
 
+    def mouseDoubleClickEvent(self, e):
+        if self.child and self.arcade is not None:
+            self.arcade.open_single(self.era, self.layout_idx)
+
     def mousePressEvent(self, e):
         if self.watch:
             self.leave_watch()
@@ -2921,13 +4318,166 @@ class PinballView(QWidget):
         super().closeEvent(e)
 
 
+SEASON_NAMES = {"auto": "日付で自動", "winter": "冬（雪）", "spring": "春（桜）",
+                "summer": "夏（ほたる・花火）", "autumn": "秋（もみじ）", "none": "なし"}
+SEASON_ORDER = ["auto", "winter", "spring", "summer", "autumn", "none"]
+
+
+def next_season(cur):
+    return SEASON_ORDER[(SEASON_ORDER.index(cur) + 1) % len(SEASON_ORDER)] \
+        if cur in SEASON_ORDER else "auto"
+
+
+# ======================================================================
+#  ゲームセンター：台を横にずらりと並べる
+# ======================================================================
+class ArcadeWindow(QWidget):
+    def __init__(self, single, n=4):
+        super().__init__()
+        self.single = single
+        self.setWindowTitle(f"眺めるピンボール ゲームセンター v{VERSION}")
+        self.n = max(2, min(6, n))
+        self.views = []
+        from PySide6.QtWidgets import QHBoxLayout
+        self.box = QHBoxLayout(self)
+        self.box.setContentsMargins(18, 14, 18, 14)
+        self.box.setSpacing(16)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.music = QTimer(self)
+        self.music.timeout.connect(self.tick_music)
+        self.music.start(200)
+        self.build()
+
+    def lineup(self):
+        today = single_layout = self.single.layout_idx
+        hist = [(1, 0), (2, 0), (3, 0), (0, today)]
+        if self.n <= 4:
+            return hist[4 - self.n:]
+        return hist + [(0, (today + k) % len(LAYOUTS)) for k in range(1, self.n - 3)]
+
+    def build(self):
+        for v in self.views:
+            v.timer.stop()
+            self.box.removeWidget(v)
+            v.deleteLater()
+        self.views = []
+        for era, lay in self.lineup():
+            v = PinballView(child=True, era=era, layout=lay, arcade=self, sound=self.single.sound)
+            v.sound_on = self.single.sound_on
+            v.season_mode = self.single.season_mode
+            v.theme_key = self.single.theme_key
+            v.trail = self.single.trail
+            self.box.addWidget(v, 1)
+            self.views.append(v)
+
+    def tick_music(self):
+        on = self.single.sound_on and any(v.table.mb and not v.paused for v in self.views)
+        self.single.sound.loop("mbmusic", on)
+
+    def paintEvent(self, ev):
+        p = QPainter(self)
+        g = QRadialGradient(self.width() / 2, self.height() * 0.3, self.width())
+        g.setColorAt(0.0, QColor(40, 14, 50))
+        g.setColorAt(1.0, QColor(6, 4, 12))
+        p.fillRect(self.rect(), QBrush(g))
+        p.setPen(QPen(QColor(255, 60, 160, 60), 2))       # 床のもよう
+        for k in range(0, self.width() + self.height(), 40):
+            p.drawLine(QPointF(k, self.height()), QPointF(k - self.height() * 0.4, 0))
+        p.end()
+
+    def open_single(self, era, layout):
+        s = self.single
+        s.era, s.layout_idx = era, layout
+        s.table = s.make_table()
+        if not era:
+            s.table.launch()
+        s.snaps, s.replay_queue = [], None
+        self.close()
+
+    def closeEvent(self, e):
+        for v in self.views:
+            v.timer.stop()
+        self.music.stop()
+        self.single.sound.loop("mbmusic", False)
+        self.single.timer.start(16)
+        self.single.clock.restart()
+        if self.isFullScreen():
+            self.single.showFullScreen()
+        else:
+            self.single.show()
+        super().closeEvent(e)
+
+    def keyPressEvent(self, e):
+        k = e.key()
+        if k in (Qt.Key_Plus, Qt.Key_Equal, Qt.Key_Up) and self.n < 6:
+            self.n += 1
+            self.build()
+        elif k in (Qt.Key_Minus, Qt.Key_Down) and self.n > 2:
+            self.n -= 1
+            self.build()
+        elif k == Qt.Key_A or (k == Qt.Key_Escape and not self.isFullScreen()):
+            self.close()
+        elif k == Qt.Key_Escape:
+            self.showNormal()
+            self.unsetCursor()
+        elif k in (Qt.Key_F11, Qt.Key_F, Qt.Key_W):
+            if self.isFullScreen():
+                self.showNormal()
+                self.unsetCursor()
+            else:
+                self.showFullScreen()
+                if k == Qt.Key_W:
+                    self.setCursor(Qt.BlankCursor)
+        elif k == Qt.Key_S:
+            self.single.sound_on = not self.single.sound_on
+            for v in self.views:
+                v.sound_on = self.single.sound_on
+            self.single.save()
+        elif k == Qt.Key_B:
+            for v in self.views:
+                if len(v.table.balls) < 12:
+                    v.table.rain(24)
+        elif k == Qt.Key_K:
+            self.single.season_mode = next_season(self.single.season_mode)
+            self.single.save()
+            for v in self.views:
+                v.season_mode = self.single.season_mode
+                v.flakes = []
+        elif k == Qt.Key_P:
+            for v in self.views:
+                v.paused = not v.paused
+        elif k == Qt.Key_T:
+            for v in self.views:
+                v.trail = not v.trail
+
+
+def open_arcade(single, n=4):
+    single.timer.stop()                                    # 1台の画面は休ませる
+    single.hide()
+    a = ArcadeWindow(single, n)
+    single._arcade = a
+    screen = single.screen().availableGeometry() if single.screen() else None
+    if screen is not None:
+        a.resize(int(screen.width() * 0.9), int(screen.height() * 0.85))
+    else:
+        a.resize(1600, 950)
+    a.show()
+    a.activateWindow()
+    return a
+
+
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("pinball-watch")
     full = "--fullscreen" in sys.argv or "-f" in sys.argv
     watch = "--watch" in sys.argv or "-w" in sys.argv
-    w = PinballView(fullscreen=full, watch=watch)
-    if not (full or watch):
+    arcade = "--arcade" in sys.argv
+    w = PinballView(fullscreen=full and not arcade, watch=watch and not arcade)
+    if arcade:
+        a = open_arcade(w)
+        if full or watch:
+            a.showFullScreen()
+    elif not (full or watch):
         w.show()
     sys.exit(app.exec())
 
